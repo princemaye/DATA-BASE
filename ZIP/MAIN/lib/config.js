@@ -1,4 +1,4 @@
-export default {
+module.exports = {
   
 torrentApi: "https://seedr-new.vercel.app",
 apilink: "https://www.dark-yasiya-api.site",

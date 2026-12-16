@@ -1,20 +1,26 @@
-import * as __import0 from "prince-baileys";
-import __import1 from "fs";
 const {
     proto,
     downloadContentFromMessage,
+    downloadMediaMessage: baileysDownloadMediaMessage,
     getContentType
-} = __import0
-const fs = __import1
+} = require('prince-baileys')
+const fs = require('fs')
 
+const isViewOnceType = (type) => type === 'viewOnceMessage' || type === 'viewOnceMessageV2' || type === 'viewOnceMessageV2Extension'
 
 const downloadMediaMessage = async (m, filename) => {
-    if (m.type === 'viewOnceMessage') {
+    if (isViewOnceType(m.type)) {
         m.type = m.msg.type
     }
     if (m.type === 'imageMessage') {
         var nameJpg = filename ? filename + '.jpg' : 'undefined.jpg'
-        const stream = await downloadContentFromMessage(m.msg, 'image')
+        let stream
+        try {
+            stream = await downloadContentFromMessage(m.msg, 'image')
+        } catch (error) {
+            if (!m.fakeObj || typeof baileysDownloadMediaMessage !== 'function') throw error
+            return baileysDownloadMediaMessage(m.fakeObj, 'buffer', {}, {})
+        }
         let buffer = Buffer.from([])
         for await (const chunk of stream) {
             buffer = Buffer.concat([buffer, chunk])
@@ -23,7 +29,13 @@ const downloadMediaMessage = async (m, filename) => {
         return fs.readFileSync(nameJpg)
     } else if (m.type === 'videoMessage') {
         var nameMp4 = filename ? filename + '.mp4' : 'undefined.mp4'
-        const stream = await downloadContentFromMessage(m.msg, 'video')
+        let stream
+        try {
+            stream = await downloadContentFromMessage(m.msg, 'video')
+        } catch (error) {
+            if (!m.fakeObj || typeof baileysDownloadMediaMessage !== 'function') throw error
+            return baileysDownloadMediaMessage(m.fakeObj, 'buffer', {}, {})
+        }
         let buffer = Buffer.from([])
         for await (const chunk of stream) {
             buffer = Buffer.concat([buffer, chunk])
@@ -32,7 +44,13 @@ const downloadMediaMessage = async (m, filename) => {
         return fs.readFileSync(nameMp4)
     } else if (m.type === 'audioMessage') {
         var nameMp3 = filename ? filename + '.mp3' : 'undefined.mp3'
-        const stream = await downloadContentFromMessage(m.msg, 'audio')
+        let stream
+        try {
+            stream = await downloadContentFromMessage(m.msg, 'audio')
+        } catch (error) {
+            if (!m.fakeObj || typeof baileysDownloadMediaMessage !== 'function') throw error
+            return baileysDownloadMediaMessage(m.fakeObj, 'buffer', {}, {})
+        }
         let buffer = Buffer.from([])
         for await (const chunk of stream) {
             buffer = Buffer.concat([buffer, chunk])
@@ -67,13 +85,21 @@ const sms = (conn, m) => {
         m.chat = m.key.remoteJid
         m.fromMe = m.key.fromMe
         m.isGroup = m.chat.endsWith('@g.us')
-        m.sender = m.fromMe ? conn.user.id.split(':')[0] + '@s.whatsapp.net' : m.isGroup ? m.key.participant : m.key.remoteJid
+        const participant = m.key.participant || m.key.remoteJid
+        const participantPn = m.key.participantPn || m.key.senderPn
+        // LID-mode groups use participantPn as the phone identity when participant is an @lid JID.
+        const normalizedParticipant = participant?.endsWith('@lid') && participantPn
+            ? (participantPn.includes('@') ? participantPn : `${participantPn}@s.whatsapp.net`)
+            : participant
+        m.sender = m.fromMe
+            ? `${String(conn.user?.id || '').split(':')[0]}@s.whatsapp.net`
+            : m.isGroup ? normalizedParticipant : m.key.remoteJid
     }
     if (m.message) {
         m.type = getContentType(m.message)
-        m.msg = (m.type === 'viewOnceMessage') ? m.message[m.type].message[getContentType(m.message[m.type].message)] : m.message[m.type]
+        m.msg = isViewOnceType(m.type) ? m.message[m.type].message[getContentType(m.message[m.type].message)] : m.message[m.type]
         if (m.msg) {
-            if (m.type === 'viewOnceMessage') {
+            if (isViewOnceType(m.type)) {
                 m.msg.type = getContentType(m.message[m.type].message)
             }
             var quotedMention = m.msg.contextInfo != null ? m.msg.contextInfo.participant : ''
@@ -88,8 +114,8 @@ const sms = (conn, m) => {
                 m.quoted.id = m.msg.contextInfo.stanzaId
                 m.quoted.sender = m.msg.contextInfo.participant
                 m.quoted.fromMe = m.quoted.sender.split('@')[0].includes(conn.user.id.split(':')[0])
-                m.quoted.msg = (m.quoted.type === 'viewOnceMessage') ? m.quoted[m.quoted.type].message[getContentType(m.quoted[m.quoted.type].message)] : m.quoted[m.quoted.type]
-                if (m.quoted.type === 'viewOnceMessage') {
+                m.quoted.msg = isViewOnceType(m.quoted.type) ? m.quoted[m.quoted.type].message[getContentType(m.quoted[m.quoted.type].message)] : m.quoted[m.quoted.type]
+                if (isViewOnceType(m.quoted.type)) {
                     m.quoted.msg.type = getContentType(m.quoted[m.quoted.type].message)
                 }
                 var quoted_quotedMention = m.quoted.msg.contextInfo != null ? m.quoted.msg.contextInfo.participant : ''
@@ -100,6 +126,7 @@ const sms = (conn, m) => {
                 m.quoted.fakeObj = {
                     key: {
                         remoteJid: m.chat,
+                        remoteJidAlt: m.key.remoteJidAlt,
                         fromMe: m.quoted.fromMe,
                         id: m.quoted.id,
                         participant: m.quoted.sender
@@ -218,7 +245,7 @@ const sms = (conn, m) => {
     return m
 }
 
-export default {
+module.exports = {
     sms,
     downloadMediaMessage
 }

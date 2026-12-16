@@ -433,4 +433,4 @@ const lang = {
   }
 };
 
-export default lang;
+module.exports = lang;

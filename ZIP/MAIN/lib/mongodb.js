@@ -1,5 +1,4 @@
-import * as __import0 from "mongodb";
-const { MongoClient } = __import0;
+const { MongoClient } = require("mongodb");
 const dbName = "autoReplies";
 let client = null
 
@@ -142,7 +141,7 @@ async function findReplies(replycollectionName, trigger) {
 }
 
 
-export default {  
+module.exports = {  
                    saveAutoReply, 
                    deleteAutoReply, 
                    updateAutoReply, 

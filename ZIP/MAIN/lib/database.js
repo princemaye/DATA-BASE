@@ -1,7 +1,5 @@
-import * as __import0 from "mongodb";
-import * as configModule from "../config.js";
-const { MongoClient, ObjectId } = __import0;
-const config = configModule.default ?? configModule.config ?? configModule;
+const { MongoClient, ObjectId } = require("mongodb");
+const config = require("../config");
 const dbName = "config_db";
 let db;
 
@@ -66,7 +64,7 @@ let inputConfig = {
   }
 };
 
-export default class DBM {
+module.exports = class DBM {
   constructor() {}
 
   async connect(client) {

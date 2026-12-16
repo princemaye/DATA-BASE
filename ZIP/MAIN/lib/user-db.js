@@ -1,7 +1,5 @@
-import * as __import0 from "@octokit/rest";
-import * as configModule from "../config.js";
-const { Octokit } = __import0;
-const config = configModule.default ?? configModule.config ?? configModule;
+const { Octokit } = require("@octokit/rest");
+const config = require("../config");
 let inputConfig = {
   ANTI_LINK: [],
   ANTI_BOT: [],
@@ -331,4 +329,4 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
   
 }
 
-export default GitHubUserData;
+module.exports = GitHubUserData;

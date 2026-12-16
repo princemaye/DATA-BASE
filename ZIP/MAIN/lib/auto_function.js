@@ -1,5 +1,4 @@
-import * as __import0 from "@octokit/rest";
-const { Octokit } = __import0;
+const { Octokit } = require("@octokit/rest");
 
 class GitHubDB {
     constructor(token, userName, repoName, filePath) {
@@ -151,4 +150,4 @@ class GitHubDB {
     }
 }
 
-export default GitHubDB;
+module.exports = GitHubDB;

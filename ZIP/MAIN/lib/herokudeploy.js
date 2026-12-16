@@ -1,5 +1,4 @@
-import __import0 from "axios";
-const axios = __import0;
+const axios = require("axios");
 
 async function deployHeroku({ apiKey, appName, githubUser, githubRepo, githubToken }) {
   try {
@@ -66,4 +65,4 @@ async function deployHeroku({ apiKey, appName, githubUser, githubRepo, githubTok
   }
 }
 
-export default { deployHeroku };
+module.exports = { deployHeroku };

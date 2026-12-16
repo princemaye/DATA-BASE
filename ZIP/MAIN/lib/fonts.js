@@ -77,7 +77,7 @@ const toFancyFont = (text, style = 'smallcaps') => {
     }
 };
 
-export default {
+module.exports = {
     toSmallCaps,
     toBold,
     toItalic,

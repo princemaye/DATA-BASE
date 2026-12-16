@@ -1,37 +1,12 @@
-import __import0 from "../config.js";
-import __import1 from "os";
-import __import2 from "fs";
-import __import3 from "path";
-import * as __import4 from "prince-baileys";
-import * as __import5 from "fs/promises";
-import * as __import6 from "child_process";
-import __import7 from "../command.js";
-import __import8 from "../lib/functions.js";
-import * as __import9 from "@dark-yasiya/imgbb.js";
-import __import10 from "file-type";
-import __import11 from "../lib/mongodb.js";
-import __import12 from "../lib/user-db.js";
-import __import13 from "../lib/auto_function.js";
-import __import14 from "../lib/config.js";
-import __import15 from "../lib/fonts.js";
-import __import16 from "../lib/movie_db.js";
-import __import17 from "moment-timezone";
-import __import18 from "../lib/numreply-db.js";
-import __import19 from "../lib/language.json" with { type: 'json' };
-import __import20 from "sharp";
-import { dirname as __pathDirname } from "node:path";
-import { fileURLToPath as __fileURLToPath } from "node:url";
-const __dirname = __pathDirname(__fileURLToPath(import.meta.url));
-const __filename = __fileURLToPath(import.meta.url);
 // ============================= R E Q U E S T =============================
-const config = __import0;
-const os = __import1;
-const fs = __import2;
-const path = __import3;
-const { downloadMediaMessage } = __import4;
-const { writeFile } = __import5;
-const { exec } = __import6;
-const { cmd, commands } = __import7;
+const config = require("../config");
+const os = require("os");
+const fs = require("fs");
+const path = require("path");
+const { downloadMediaMessage, downloadContentFromMessage } = require("prince-baileys");
+const { writeFile } = require("fs/promises");
+const { exec } = require("child_process");
+const { cmd, commands } = require("../command");
 const {getBuffer,
     getGroupAdmins,
     getRandom,
@@ -46,9 +21,9 @@ const {getBuffer,
     getMyGroupDetails,
     formatMessage,
     platformAwareRestart,
-    uploadToCatbox} = __import8;
-const { image2url } = __import9;
-const fileType = __import10;
+    uploadToCatbox} = require("../lib/functions");
+const { image2url } = require('@dark-yasiya/imgbb.js');
+const fileType = require('file-type');
 
 const {
     saveAutoReply,
@@ -58,13 +33,13 @@ const {
     getAllReplies,
     findReplies,
     handleAutoReply,
-} = __import11;
-const DBM = __import12;
-const GitHubDB = __import13;
-const dbData = __import14;
-const { toSmallCaps, toBold } = __import15;
-const { resetMovie } = __import16;
-const moment = __import17;
+} = require("../lib/mongodb");
+const DBM = require("../lib/user-db");
+const GitHubDB = require("../lib/auto_function");
+const dbData = require("../lib/config");
+const { toSmallCaps, toBold } = require("../lib/fonts");
+const { resetMovie } = require("../lib/movie_db");
+const moment = require("moment-timezone");
 const ymd_db = new DBM(dbData.TOKEN, dbData.USER_NAME, dbData.REPO_NAME);
 const auto_rep = new GitHubDB(
     dbData.TOKEN,
@@ -74,7 +49,189 @@ const auto_rep = new GitHubDB(
 );
 const tableName = dbData.tableName;
 const key = dbData.key;
-const { storenumrepdata } = __import18;
+const { storenumrepdata } = require("../lib/numreply-db");
+
+const VV_MEDIA_TYPES = {
+    imageMessage: "image",
+    videoMessage: "video",
+    audioMessage: "audio",
+    stickerMessage: "sticker",
+    documentMessage: "document",
+};
+
+function vvUnwrap(message) {
+    if (!message) return null;
+    let current = message;
+    let isViewOnce = false;
+    let guard = 0;
+
+    while (current && guard++ < 8) {
+        const viewOnce = current.viewOnceMessage?.message
+            || current.viewOnceMessageV2?.message
+            || current.viewOnceMessageV2Extension?.message;
+        if (viewOnce) {
+            isViewOnce = true;
+            current = viewOnce;
+            continue;
+        }
+
+        const wrapped = current.ephemeralMessage?.message
+            || current.documentWithCaptionMessage?.message;
+        if (wrapped) {
+            current = wrapped;
+            continue;
+        }
+        break;
+    }
+
+    if (current?.lottieStickerMessage?.message) {
+        current = current.lottieStickerMessage.message;
+    }
+
+    const ignored = new Set([
+        "messageContextInfo",
+        "senderKeyDistributionMessage",
+        "protocolMessage",
+    ]);
+    const innerType = Object.keys(current || {}).find((type) => !ignored.has(type));
+    if (!innerType || !VV_MEDIA_TYPES[innerType]) return null;
+
+    const mediaMsg = current[innerType];
+    if (mediaMsg?.viewOnce) isViewOnce = true;
+    return {
+        inner: current,
+        innerType,
+        mediaMsg,
+        isViewOnce,
+        caption: mediaMsg?.caption || "",
+    };
+}
+
+async function vvResolveMessage(conn, quoted) {
+    const quotedKey = quoted?.fakeObj?.key || {};
+    let original = null;
+
+    if (quotedKey.remoteJid && quotedKey.id && typeof conn.loadMessage === "function") {
+        for (const jid of [quotedKey.remoteJid, quotedKey.remoteJidAlt].filter(Boolean)) {
+            try {
+                const stored = await conn.loadMessage(jid, quotedKey.id);
+                if (stored?.message) {
+                    original = stored.message;
+                    break;
+                }
+            } catch (error) {
+                console.warn("[vv] stored-message lookup failed:", error.message);
+            }
+        }
+    }
+
+    original ||= quoted?.fakeObj?.message;
+    original ||= quoted?.type ? { [quoted.type]: quoted[quoted.type] } : null;
+    return { target: vvUnwrap(original), key: quotedKey };
+}
+
+async function vvDownload(conn, resolved) {
+    const { target, key } = resolved;
+    if (!target) return { error: "no supported media found" };
+
+    const { innerType, mediaMsg } = target;
+    const mediaType = VV_MEDIA_TYPES[innerType];
+    const fullMessage = {
+        key: {
+            remoteJid: key.remoteJid,
+            remoteJidAlt: key.remoteJidAlt,
+            id: key.id,
+            participant: key.participant || undefined,
+            fromMe: Boolean(key.fromMe),
+        },
+        message: { [innerType]: mediaMsg },
+    };
+
+    if (!mediaMsg.url && !mediaMsg.directPath && mediaMsg.mediaKey
+        && typeof conn.updateMediaMessage === "function") {
+        try {
+            await conn.updateMediaMessage(fullMessage);
+        } catch (error) {
+            console.warn("[vv] media re-upload failed:", error.message);
+        }
+    }
+
+    let lastError = null;
+    try {
+        const buffer = await downloadMediaMessage(
+            fullMessage,
+            "buffer",
+            {},
+            { reuploadRequest: conn.updateMediaMessage, logger: console },
+        );
+        if (buffer?.length) return { buffer };
+        lastError = "downloadMediaMessage returned an empty buffer";
+    } catch (error) {
+        lastError = `downloadMediaMessage: ${error.message}`;
+    }
+
+    try {
+        const stream = await downloadContentFromMessage(mediaMsg, mediaType);
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        const buffer = Buffer.concat(chunks);
+        if (buffer.length) return { buffer };
+        lastError += " | stream returned an empty buffer";
+    } catch (error) {
+        lastError += ` | stream: ${error.message}`;
+    }
+    return { error: lastError || "media download failed" };
+}
+
+async function handleViewOnceCommand(conn, mek, context, privateResult, options = {}) {
+    const { from, quoted, reply, isOwner, sender } = context;
+    const { ownerOnly = true, allowNonViewOnce = false, destination: destinationOverride, suppressQuote = false, silentUnsupported = false } = options;
+    if (ownerOnly && !isOwner) return reply(ownerMg);
+    if (!quoted) return silentUnsupported ? undefined : reply("Reply to a View Once image, video, audio, sticker, or document.");
+
+    try {
+        const resolved = await vvResolveMessage(conn, quoted);
+        if (!resolved.target) return silentUnsupported ? undefined : reply("❌ No supported media found in the quoted message.");
+        if (!allowNonViewOnce && !resolved.target.isViewOnce) return reply('❌ This is not a "View Once" media message.');
+
+        const result = await vvDownload(conn, resolved);
+        if (!result.buffer) {
+            console.error(`[vv] ${result.error}`);
+            return reply(`❌ Failed to retrieve view-once media.\n${result.error}`);
+        }
+
+        const destination = destinationOverride || (privateResult ? (sender || from) : from);
+        const sendOptions = privateResult || suppressQuote ? {} : { quoted: mek };
+        const { innerType, mediaMsg, caption } = resolved.target;
+        const payload = { caption };
+
+        if (innerType === "imageMessage") payload.image = result.buffer;
+        if (innerType === "videoMessage") {
+            payload.video = result.buffer;
+            payload.mimetype = mediaMsg.mimetype || "video/mp4";
+        }
+        if (innerType === "audioMessage") {
+            payload.audio = result.buffer;
+            payload.mimetype = mediaMsg.mimetype || "audio/mpeg";
+            payload.ptt = Boolean(mediaMsg.ptt);
+        }
+        if (innerType === "stickerMessage") {
+            payload.sticker = result.buffer;
+            delete payload.caption;
+        }
+        if (innerType === "documentMessage") {
+            payload.document = result.buffer;
+            payload.fileName = mediaMsg.fileName || "view-once-document";
+            payload.mimetype = mediaMsg.mimetype || "application/octet-stream";
+        }
+
+        await conn.sendMessage(destination, payload, sendOptions);
+    } catch (error) {
+        console.error("View Once Error:", error);
+        return reply(`❌ Error processing the View Once media: ${error.message}`);
+    }
+}
+
 function formatNumber(num) {
     return String(num).padStart(2, "0");
 }
@@ -103,7 +260,7 @@ function getMimeTypeFromExtension(extension) {
 }
 
 // ============================= L A N G U A G E =============================
-var allLangs = __import19;
+var allLangs = require("../lib/language.json");
 var LANG = config.LANG === "EN" ? "EN" : config.LANG === "FR" ? "FR" : "EN";
 
 var lang = allLangs[LANG];
@@ -1509,7 +1666,7 @@ cmd(
         try {
             if (!isOwners) return await reply(ownerMg);
 
-            const { exec } = __import6;
+            const { exec } = require("child_process");
             await reply(restartMg);
 
             if (
@@ -1679,188 +1836,12 @@ cmd(
         pattern: "vv2",
         react: "👁️",
         alias: ["getvv2", "viewonce2"],
-        desc: "View once media extractor",
+        desc: "View once media extractor (send privately)",
         category: "owner",
-        use: "vv <reply to view once>",
+        use: "vv2 <reply to view once>",
         filename: __filename,
     },
-    async (
-        conn,
-        mek,
-        m,
-        {
-            from,
-            l,
-            isDev,
-            msg,
-            quoted,
-            body,
-            isCmd,
-            command,
-            args,
-            q,
-            isGroup,
-            sender,
-            senderNumber,
-            botNumber2,
-            botNumber,
-            pushname,
-            isMe,
-            isOwner,
-            groupMetadata,
-            groupName,
-            participants,
-            groupAdmins,
-            isBotAdmins,
-            isAdmins,
-            reply,
-        },
-    ) => {
-        if (!isOwner) return await reply(ownerMg);
-
-        if (!m.quoted) {
-            return await reply(
-                await tr(
-                    "Reply to a View Once Photo / Video or Audio ..❗.",
-                    lang,
-                ),
-            );
-        }
-
-        try {
-            // Get the owner's chat ID (your private chat)
-            const ownerChatId = conn.user.id; // This is your bot's user ID (owner's chat)
-
-            // Send notification that media will be sent to owner's chat
-            //await reply(await tr('📥 Downloading view once media... It will be sent to the owner\'s private chat.', lang));
-
-            // Check if it's a view once message
-            if (
-                m.quoted?.type === "viewOnceMessageV2" ||
-                m.quoted?.type === "viewOnceMessage"
-            ) {
-                // Get the media from the view once message
-                const viewOnceContent =
-                    m.quoted.message?.viewOnceMessageV2?.message ||
-                    m.quoted.message?.viewOnceMessage?.message;
-
-                if (viewOnceContent?.videoMessage) {
-                    // It's a video
-                    const caption = viewOnceContent.videoMessage?.caption || "";
-                    await conn.sendMessage(ownerChatId, {
-                        video: await m.quoted.download(),
-                        caption:
-                            `*🎬 View Once Video*\n\n` +
-                            `*👤 From:* ${pushname}\n` +
-                            `*📞 Sender:* ${senderNumber}\n` +
-                            `*💬 In:* ${isGroup ? groupName : "Private Chat"}\n` +
-                            (isGroup ? `*🏷️ Group ID:* ${from}\n` : "") +
-                            `*📅 Time:* ${getDateAndTime()}\n\n` +
-                            (caption ? `*📝 Caption:* ${caption}\n` : "") +
-                            `${config.CAP || ""}`,
-                        mimetype:
-                            viewOnceContent.videoMessage?.mimetype ||
-                            "video/mp4",
-                    });
-                } else if (viewOnceContent?.imageMessage) {
-                    // It's an image
-                    const caption = viewOnceContent.imageMessage?.caption || "";
-                    await conn.sendMessage(ownerChatId, {
-                        image: await m.quoted.download(),
-                        caption:
-                            `*🖼️ View Once Image*\n\n` +
-                            `*👤 From:* ${pushname}\n` +
-                            `*📞 Sender:* ${senderNumber}\n` +
-                            `*💬 In:* ${isGroup ? groupName : "Private Chat"}\n` +
-                            (isGroup ? `*🏷️ Group ID:* ${from}\n` : "") +
-                            `*📅 Time:* ${getDateAndTime()}\n\n` +
-                            (caption ? `*📝 Caption:* ${caption}\n` : "") +
-                            `${config.CAP || ""}`,
-                    });
-                } else if (viewOnceContent?.audioMessage) {
-                    // It's an audio
-                    await conn.sendMessage(ownerChatId, {
-                        audio: await m.quoted.download(),
-                        mimetype:
-                            viewOnceContent.audioMessage?.mimetype ||
-                            "audio/mpeg",
-                        caption:
-                            `*🎵 View Once Audio*\n\n` +
-                            `*👤 From:* ${pushname}\n` +
-                            `*📞 Sender:* ${senderNumber}\n` +
-                            `*💬 In:* ${isGroup ? groupName : "Private Chat"}\n` +
-                            (isGroup ? `*🏷️ Group ID:* ${from}\n` : "") +
-                            `*📅 Time:* ${getDateAndTime()}\n\n` +
-                            `${config.CAP || ""}`,
-                    });
-                } else {
-                    return await reply(
-                        await tr(
-                            "❌ Unsupported media type in view once message.",
-                            lang,
-                        ),
-                    );
-                }
-            } else {
-                // If it's not a view once message but might be regular media with view once flag
-                if (
-                    m.quoted?.videoMessage?.viewOnce ||
-                    m.quoted?.imageMessage?.viewOnce
-                ) {
-                    // Handle regular media marked as view once
-                    if (m.quoted?.videoMessage) {
-                        const caption = m.quoted.videoMessage?.caption || "";
-                        await conn.sendMessage(ownerChatId, {
-                            video: await m.quoted.download(),
-                            caption:
-                                `*🎬 View Once Video*\n\n` +
-                                `*👤 From:* ${pushname}\n` +
-                                `*📞 Sender:* ${senderNumber}\n` +
-                                `*💬 In:* ${isGroup ? groupName : "Private Chat"}\n` +
-                                (isGroup ? `*🏷️ Group ID:* ${from}\n` : "") +
-                                `*📅 Time:* ${getDateAndTime()}\n\n` +
-                                (caption ? `*📝 Caption:* ${caption}\n` : "") +
-                                `${config.CAP || ""}`,
-                            mimetype:
-                                m.quoted.videoMessage?.mimetype || "video/mp4",
-                        });
-                    } else if (m.quoted?.imageMessage) {
-                        const caption = m.quoted.imageMessage?.caption || "";
-                        await conn.sendMessage(ownerChatId, {
-                            image: await m.quoted.download(),
-                            caption:
-                                `*🖼️ View Once Image*\n\n` +
-                                `*👤 From:* ${pushname}\n` +
-                                `*📞 Sender:* ${senderNumber}\n` +
-                                `*💬 In:* ${isGroup ? groupName : "Private Chat"}\n` +
-                                (isGroup ? `*🏷️ Group ID:* ${from}\n` : "") +
-                                `*📅 Time:* ${getDateAndTime()}\n\n` +
-                                (caption ? `*📝 Caption:* ${caption}\n` : "") +
-                                `${config.CAP || ""}`,
-                        });
-                    }
-                } else {
-                    return await reply(
-                        await tr(
-                            '❌ This is not a "View Once" media. Reply to a View Once Image / Video or Audio.',
-                            lang,
-                        ),
-                    );
-                }
-            }
-
-            // Send confirmation to the original chat
-            // await reply(await tr('✅ View once media has been downloaded and sent to the owner\'s private chat.', lang));
-        } catch (error) {
-            console.error("View Once Error:", error);
-            return await reply(
-                await tr(
-                    "❌ Error processing the View Once media: " + error.message,
-                    lang,
-                ),
-            );
-        }
-    },
+    async (conn, mek, m, context) => handleViewOnceCommand(conn, mek, context, true),
 );
 
 cmd(
@@ -1873,143 +1854,7 @@ cmd(
         use: "vv <reply to view once>",
         filename: __filename,
     },
-    async (
-        conn,
-        mek,
-        m,
-        {
-            from,
-            l,
-            isDev,
-            msg,
-            quoted,
-            body,
-            isCmd,
-            command,
-            args,
-            q,
-            isGroup,
-            sender,
-            senderNumber,
-            botNumber2,
-            botNumber,
-            pushname,
-            isMe,
-            isOwner,
-            groupMetadata,
-            groupName,
-            participants,
-            groupAdmins,
-            isBotAdmins,
-            isAdmins,
-            reply,
-        },
-    ) => {
-        if (!isOwner) return await reply(ownerMg);
-
-        if (!m.quoted) {
-            return await reply(
-                await tr(
-                    "Reply to a View Once Photo / Video or Audio to upload it as normal media type..❗.",
-                    lang,
-                ),
-            );
-        }
-
-        try {
-            // Check if it's a view once message
-            if (
-                m.quoted?.type === "viewOnceMessageV2" ||
-                m.quoted?.type === "viewOnceMessage"
-            ) {
-                // Get the media from the view once message
-                const viewOnceContent =
-                    m.quoted.message?.viewOnceMessageV2?.message ||
-                    m.quoted.message?.viewOnceMessage?.message;
-
-                if (viewOnceContent?.videoMessage) {
-                    // It's a video
-                    await conn.sendMessage(from, {
-                            video: await m.quoted.download(),
-                            caption:
-                                viewOnceContent.videoMessage?.caption || "",
-                            mimetype:
-                                viewOnceContent.videoMessage?.mimetype ||
-                                "video/mp4",
-                        },
-                        { quoted: mek },
-                    );
-                } else if (viewOnceContent?.imageMessage) {
-                    // It's an image
-                    await conn.sendMessage(from, {
-                            image: await m.quoted.download(),
-                            caption:
-                                viewOnceContent.imageMessage?.caption || "",
-                        },
-                        { quoted: mek },
-                    );
-                } else if (viewOnceContent?.audioMessage) {
-                    // It's an audio
-                    await conn.sendMessage(from, {
-                            audio: await m.quoted.download(),
-                            mimetype:
-                                viewOnceContent.audioMessage?.mimetype ||
-                                "audio/mpeg",
-                        },
-                        { quoted: mek },
-                    );
-                } else {
-                    return await reply(
-                        await tr(
-                            "❌ Unsupported media type in view once message.",
-                            lang,
-                        ),
-                    );
-                }
-            } else {
-                // If it's not a view once message but might be regular media with view once flag
-                if (
-                    m.quoted?.videoMessage?.viewOnce ||
-                    m.quoted?.imageMessage?.viewOnce
-                ) {
-                    // Handle regular media marked as view once
-                    if (m.quoted?.videoMessage) {
-                        await conn.sendMessage(from, {
-                                video: await m.quoted.download(),
-                                caption: m.quoted.videoMessage?.caption || "",
-                                mimetype:
-                                    m.quoted.videoMessage?.mimetype ||
-                                    "video/mp4",
-                            },
-                            { quoted: mek },
-                        );
-                    } else if (m.quoted?.imageMessage) {
-                        await conn.sendMessage(from, {
-                                image: await m.quoted.download(),
-                                caption: m.quoted.imageMessage?.caption || "",
-                            },
-                            { quoted: mek },
-                        );
-                    }
-                } else {
-                    return await reply(
-                        await tr(
-                            '❌ This is not a "View Once" media. Reply to a View Once Image / Video or Audio.',
-                            lang,
-                        ),
-                    );
-                }
-            }
-        } catch (error) {
-            console.error("View Once Error:", error);
-            return await reply(
-                await tr(
-                    "❌ Error processing the View Once media: " + error.message,
-                    lang,
-                ),
-            );
-        }
-    },
+    async (conn, mek, m, context) => handleViewOnceCommand(conn, mek, context, false),
 );
 
 cmd(
@@ -2037,6 +1882,34 @@ cmd(
                 targetJid = mek.quoted.sender;
             } else {
                 return await reply(pfMention);
+            }
+
+            // Resolve LID to real phone JID
+            if (targetJid.endsWith("@lid")) {
+                let resolved = targetJid;
+                try {
+                    const jid = await conn.getJidFromLid(targetJid);
+                    if (jid) resolved = jid;
+                } catch {}
+
+                if (resolved === targetJid) {
+                    const senderPn =
+                        m.msg?.contextInfo?.senderPn ||
+                        mek?.message?.[Object.keys(mek.message || {})[0]]?.contextInfo?.senderPn;
+                    if (senderPn && senderPn.includes("@s.whatsapp.net")) resolved = senderPn;
+                }
+
+                if (resolved === targetJid && isGroup) {
+                    try {
+                        const groupMeta = await conn.groupMetadata(from);
+                        const participant = groupMeta.participants.find(p => p.id === targetJid || p.lid === targetJid);
+                        if (participant && (participant.pn || participant.jid)) {
+                            resolved = participant.pn || participant.jid;
+                        }
+                    } catch {}
+                }
+
+                targetJid = resolved;
             }
 
             const displayId = targetJid.replace(/@.*$/, "");
@@ -2119,9 +1992,54 @@ cmd(
                 return await reply("❌ Please reply to a user's message!");
             }
 
-            const realJid = m.quoted.sender;
-            const number = realJid.split("@")[0].split(":")[0];
-            const mentionJid = realJid;
+            let targetUser = m.quoted.sender;
+            let realJid = targetUser;
+
+            if (targetUser.endsWith("@lid")) {
+                try {
+                    const jid = await conn.getJidFromLid(targetUser);
+                    if (jid) realJid = jid;
+                } catch {}
+
+                if (realJid === targetUser) {
+                    const senderPn =
+                        m.msg?.contextInfo?.senderPn ||
+                        mek?.message?.[Object.keys(mek.message || {})[0]]
+                            ?.contextInfo?.senderPn;
+                    if (senderPn && senderPn.includes("@s.whatsapp.net")) {
+                        realJid = senderPn;
+                    }
+                }
+
+                if (realJid === targetUser && isGroup) {
+                    try {
+                        const groupMeta = await conn.groupMetadata(from);
+                        const participant = groupMeta.participants.find(
+                            (p) => p.id === targetUser || p.lid === targetUser,
+                        );
+                        if (
+                            participant &&
+                            (participant.pn || participant.jid)
+                        ) {
+                            realJid = participant.pn || participant.jid;
+                        }
+                    } catch {}
+                }
+
+                if (realJid === targetUser && !isGroup) {
+                    if (from.includes("@s.whatsapp.net")) {
+                        realJid = from;
+                    }
+                }
+            }
+
+            const number = realJid
+                .replace(/@s\.whatsapp\.net$/, "")
+                .replace(/@lid$/, "")
+                .split(":")[0];
+            const mentionJid = number.match(/^\d+$/)
+                ? `${number}@s.whatsapp.net`
+                : realJid;
 
             let profilePictureUrl;
             try {
@@ -2885,7 +2803,7 @@ cmd(
                 return reply("*Please reply to an image!*");
 
             const buffer = await m.quoted.download();
-            const sharp = __import20;
+            const sharp = require("sharp");
 
             const resized = await sharp(buffer)
                 .resize(720, 720, {
@@ -3251,3 +3169,6 @@ cmd(
         }
     },
 );
+
+// Export the shared resolver so index.js shortcuts use the same safe media path as vv/vv2.
+module.exports.handleViewOnceCommand = handleViewOnceCommand;

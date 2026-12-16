@@ -1,19 +1,12 @@
-import { fileURLToPath as __fileURLToPath } from "node:url";
-const __filename = __fileURLToPath(import.meta.url);
-import __import0 from "axios";
-import __import1 from "../command.js";
-import __import2 from "../lib/fonts.js";
-import __import3 from "../config.js";
-import __import4 from "../lib/language.json" with { type: 'json' };
-const axios = __import0;
-const { cmd } = __import1;
-const { toBold, toSmallCaps } = __import2;
+const axios = require("axios");
+const { cmd } = require("../command");
+const { toBold, toSmallCaps } = require('../lib/fonts');
 
 // ================= CONFIG =================
-const config = __import3;
+const config = require("../config");
 
 // ================= LANGUAGE =================
-const allLangs = __import4;
+const allLangs = require("../lib/language.json");
 const LANG = config.LANG === 'EN' ? 'EN' 
          : config.LANG === 'FR' ? 'FR' 
          : 'EN';
@@ -3335,7 +3328,7 @@ cmd({
   await efStartTournament(conn, from, game);
 });
 
-export default {
+module.exports = {
   triviaGames,
   handleTriviaInput,
   flagGames,

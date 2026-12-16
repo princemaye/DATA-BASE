@@ -1,5 +1,4 @@
-import * as __import0 from "mongodb";
-const { MongoClient } = __import0;
+const { MongoClient } = require("mongodb");
 
 class SessionManager {
   constructor(uri, dbName = "princeBot", collectionName = "sessions") {
@@ -50,4 +49,4 @@ class SessionManager {
   }
 }
 
-export default SessionManager;
+module.exports = SessionManager;

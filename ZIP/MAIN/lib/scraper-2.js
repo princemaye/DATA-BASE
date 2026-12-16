@@ -1,5 +1,4 @@
-import __import0 from "axios";
-const axios = __import0;
+const axios = require('axios');
 
 async function convert(id, type, state) {
   try {
@@ -39,7 +38,7 @@ async function infoconvert(id, type, state) {
   }
 }
 
-export default class Dailymotion {
+module.exports = class Dailymotion {
   constructor() {}
 
   async download(query, format = 'mp4') {

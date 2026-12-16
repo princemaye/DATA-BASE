@@ -1,34 +1,3 @@
-import * as __import0 from "prince-baileys";
-import __import1 from "fs";
-import __import2 from "pino";
-import * as configModule from "./config.js";
-import __import4 from "qrcode-terminal";
-import __import5 from "node-cache";
-import __import6 from "util";
-import __import7 from "axios";
-import * as __import8 from "megajs";
-import __import9 from "path";
-import __import10 from "chalk";
-import __import11 from "os";
-import * as __import12 from "mongodb";
-import * as __import13 from "pg";
-import * as __import14 from "child_process";
-import __import15 from "zlib";
-import __import16 from "./command.js";
-import __import17 from "./lib/warning_db.js";
-import * as __import18 from "zlib";
-import __import19 from "express";
-import __import20 from "./lib/language.js";
-import __import21 from "./lib/functions.js";
-import __import22 from "./lib/numreply-db.js";
-import __import23 from "./lib/msg.js";
-import __import24 from "./lib/config.js";
-import __import25 from "./lib/user-db.js";
-import __import26 from "./lib/auto_function.js";
-import __import27 from "./lib/msg-counter.js";
-import { dirname as __pathDirname } from "node:path";
-import { fileURLToPath as __fileURLToPath } from "node:url";
-const __dirname = __pathDirname(__fileURLToPath(import.meta.url));
 const {
     default: makeWASocket,
     useMultiFileAuthState,
@@ -40,6 +9,7 @@ const {
     Browsers,
     getAggregateVotesInPollMessage,
     makeCacheableSignalKeyStore,
+    receivedPendingNotifications,
     generateWAMessageFromContent,
     generateForwardMessageContent,
     getDevice,
@@ -47,25 +17,28 @@ const {
     proto,
     downloadContentFromMessage,
     jidDecode,
-    } = __import0;
+    makeInMemoryStore
+    } = require('prince-baileys');
 
 
-const fs = __import1;
-const P = __import2;
-const config = configModule.default ?? configModule.config ?? configModule;
+const fs = require('fs');
+const P = require('pino');
+const config = require('./config');
 
-const qrcode = __import4;
-const NodeCache = __import5;
-const util = __import6;
-const axios = __import7;
-const { File } = __import8;
-const path = __import9;
-const chalk = __import10;
-const os = __import11;
-const { MongoClient } = __import12;
-const { Pool } = __import13;
-const { execSync, exec } = __import14;
-const zlib = __import15;
+const qrcode = require('qrcode-terminal');
+const NodeCache = require('node-cache');
+const util = require('util');
+const axios = require('axios');
+const { File } = require('megajs');
+const path = require('path');
+const chalk = require("chalk");
+const os = require('os');
+const { MongoClient } = require('mongodb');
+const { Pool } = require('pg');
+const { execSync, exec } = require("child_process");
+const zlib = require('zlib');
+const { loadSessionByCode } = require('./lib/session-store');
+const { logBotMessage, logBotDispatch, logBotError } = require('./logger');
 const msgRetryCounterCache = new NodeCache();
 const groupCache = new NodeCache({
   stdTTL: 60 * 5,
@@ -73,7 +46,7 @@ const groupCache = new NodeCache({
 });
 
 const l = console.log;
-const { cmd, commands } = __import16;
+const { cmd, commands } = require('./command');
 
 const SESSION_NAME = config.SESSION_NAME || 'ymd_session'
 const sessionFolder = path.join(__dirname, SESSION_NAME);
@@ -94,15 +67,71 @@ function getCredFiles(folder) {
     .filter(file => file.endsWith('.json'))
     .map(file => path.join(folder, file));
 }
-const WarningDB = __import17;
+const WarningDB = require('./lib/warning_db');
 var session = false
 //===================SESSION============================
+let sessionLoadPromise = Promise.resolve();
+
+async function loadMAYELSession(id) {
+    if (!id || typeof id !== 'string') {
+        throw new Error("❌ SESSION is missing or invalid");
+    }
+
+    const [header, sessionValue] = id.split(';;;');
+    if (header !== 'MAYEL' || !sessionValue) {
+        throw new Error("❌ Invalid session format. Expected 'MAYEL;;;.....'");
+    }
+
+    let decompressedData;
+    if (/^[A-Za-z0-9]{6,32}$/.test(sessionValue)) {
+        decompressedData = await loadSessionByCode(sessionValue);
+    } else {
+        // Backward compatibility for full MAYEL;;;gzip-base64 sessions.
+        const cleanB64 = sessionValue.replace('...', '');
+        decompressedData = zlib.gunzipSync(Buffer.from(cleanB64, 'base64'));
+    }
+
+    let archivedAuth;
+    try {
+        archivedAuth = JSON.parse(decompressedData.toString('utf8'));
+    } catch (_) {
+        archivedAuth = null;
+    }
+
+    fs.rmSync(sessionFolder, { recursive: true, force: true });
+    fs.mkdirSync(sessionFolder, { recursive: true });
+
+    if (archivedAuth?.format === 'keith-multifile-auth-v1' && archivedAuth.files) {
+        for (const [relative, encoded] of Object.entries(archivedAuth.files)) {
+            if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) {
+                throw new Error(`Invalid archived auth path: ${relative}`);
+            }
+
+            const target = path.join(sessionFolder, relative);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, Buffer.from(encoded, 'base64'));
+        }
+
+        console.log(`📡 Session      : 🔑 Complete multi-file MAYEL session loaded (${Object.keys(archivedAuth.files).length} files)`);
+    } else {
+        // Backward compatibility for legacy creds-only session records.
+        fs.writeFileSync(sessionFile, decompressedData);
+        console.warn('⚠️ Legacy creds-only MAYEL session loaded; app-state features require a new pairing');
+    }
+}
+
 if (!fs.existsSync(sessionFile)) {
     if (config.SESSION_ID) {
         const id = config.SESSION_ID;
 
+        // MAYEL;;;CODE or MAYEL;;;gzip-base64 type
+        if (id.startsWith('MAYEL;;;')) {
+            sessionLoadPromise = loadMAYELSession(id).catch((e) => {
+                console.error('📡 Session      : ❌ Error loading MAYEL session:', e.message);
+            });
+
         // Base64 type
-        if (id.startsWith("PRINCE-MDX=")) {
+        } else if (id.startsWith("PRINCE-MDX=")) {
             try {
                 const sessdata = id.split("=")[1];
                 const base64Decode = (str) => Buffer.from(str, "base64").toString("utf-8");
@@ -177,7 +206,7 @@ if (!fs.existsSync(sessionFile)) {
 
                 const cleanB64 = b64data.replace('...', '');
                 const compressedData = Buffer.from(cleanB64, 'base64');
-                const decompressedData = __import18.gunzipSync(compressedData);
+                const decompressedData = require('zlib').gunzipSync(compressedData);
 
                 if (!fs.existsSync(sessionFolder)) {
                     fs.mkdirSync(sessionFolder, { recursive: true });
@@ -200,7 +229,7 @@ if (!fs.existsSync(sessionFile)) {
 
                 const cleanB64 = b64data.replace('...', '');
                 const compressedData = Buffer.from(cleanB64, 'base64');
-                const decompressedData = __import18.gunzipSync(compressedData);
+                const decompressedData = require('zlib').gunzipSync(compressedData);
 
                 if (!fs.existsSync(sessionFolder)) {
                     fs.mkdirSync(sessionFolder, { recursive: true });
@@ -323,8 +352,8 @@ async function joinSupportGroup(inviteLink, conn) {
       await conn.groupAcceptInvite(code);
       console.log("👥 Group Join   : 📲 Joined Successfully");
     } else {
-      const botId = conn.user?.id || conn.user?.lid;
-      const isBotInGroup = metadata.participants.some(p => p.id === botId || p.lid === botId);
+      const botId = conn.user?.lid.split(':')[0] + "@lid" || conn.user?.id.split(':')[0] + "@s.whatsapp.net";
+      const isBotInGroup = metadata.participants.some(p => p.id === botId);
 
       if (isBotInGroup) {
         console.log("👥 Group Join   : ✅ Already in the group.");
@@ -434,31 +463,32 @@ if (!fs.existsSync("./temp")) {
     fs.mkdirSync("./temp", { recursive: true });
 }
 // <<==========PORTS===========>>
-const express = __import19;
+const express = require("express");
 const app = express();
 const port = process.env.PORT || config.PORT || 5000;
 let qrCodeData = '';
 let isConnected = false;
 //====================================
 async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
-       let connectionMessageId;
        async function connectToWA() {
 
-    const lang = __import20;
+    await sessionLoadPromise;
+
+    const lang = require('./lib/language');
     const langFilePath = path.join(__dirname, "lib", 'language.json');
     // Write JSON object to file
     fs.writeFileSync(langFilePath, JSON.stringify(lang, null, 2), 'utf8');
 
            
     const botData = await loadBotData(`https://raw.githubusercontent.com/${userName}/${repoName}/refs/heads/main/BOT-DATA/data.json`);
-    const { pairSite, releaseVersion, tableName, supportGroup, logo, footer, contextBody, publicRepo, officialChannel, newsletters, nonbuttonDbUrl, officialSite, antiBotId, antiBotCpation, token, user, supGpAccess, betaBotLid } = botData || {};             
-    const { getBuffer, getGroupAdmins, isParticipantAdmin, getParticipantIds, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, fetchBuffer, getFile, getDateAndTime, formatMessage, platformAwareRestart, getContextInfo } = __import21;
-    const { pqs_connection_start, start_numrep_process, upload_to_pqs, get_data_from_pqs, storenumrepdata, getstorednumrep } = __import22
-    const { sms, downloadMediaMessage } = __import23;
-    let dbData = __import24;
-    const DBM = __import25;
-    const GitHubDB = __import26;
-    const msgCounter = __import27;
+    const { pairSite, releaseVersion, tableName, supportGroup, logo, footer, contextBody, connectMsgSendNb, publicRepo, officialChannel, newsletters, nonbuttonDbUrl, officialSite, antiBotId, antiBotCpation, token, user, supGpAccess, betaBotLid } = botData || {};             
+    const { getBuffer, getGroupAdmins, isParticipantAdmin, getParticipantIds, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, fetchBuffer, getFile, getDateAndTime, formatMessage, platformAwareRestart, getContextInfo } = require('./lib/functions');
+    const { pqs_connection_start, start_numrep_process, upload_to_pqs, get_data_from_pqs, storenumrepdata, getstorednumrep } = require(`./lib/numreply-db.js`)
+    const { sms, downloadMediaMessage } = require('./lib/msg');
+    let dbData = require("./lib/config");
+    const DBM = require("./lib/user-db");
+    const GitHubDB = require("./lib/auto_function");
+    const msgCounter = require("./lib/msg-counter");
     dbData.TOKEN = `ghp_${base64Decode(token)}`
     dbData.USER_NAME = user;
     dbData.REPO_NAME = "USER-DB";
@@ -494,16 +524,30 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
            let warning_db;
     
     let messageCache = new Map();
-    const conn = makeWASocket({
-            logger: P({ level: "fatal" }).child({ level: "fatal" }),
-            browser: Browsers.windows("Chrome"),
-            fireInitQueries: false,
-            shouldSyncHistoryMessage: () => false,
+        // Keep routine protocol chatter out of production logs; set WA_LOG_LEVEL=debug when tracing is needed.
+        const waLogLevel = process.env.WA_LOG_LEVEL || 'warn';
+        const conn = makeWASocket({
+            logger: P({ level: waLogLevel }).child({ level: waLogLevel }),
+            browser: Browsers.android ? Browsers.android("Chrome") : Browsers.windows("Chrome"),
+            // Keep outgoing messages from this WhatsApp account visible to
+            // messages.upsert. This is required for commands sent by the bot
+            // account itself, especially in group chats.
+            emitOwnEvents: true,
             syncFullHistory: false,
+            markOnlineOnConnect: false,
             generateHighQualityLinkPreview: true,
             auth: state,
             version
         })
+
+        // Match Testm's event handling: do not let Baileys buffer message
+        // events behind slow group metadata or other async handlers. This is
+        // especially important for commands sent from the bot account itself.
+        if (conn.ev && typeof conn.ev.buffer === 'function') {
+            conn.ev.buffer = () => {};
+        }
+
+        conn.loadMessage = loadMessage;
 
     conn.ev.on('connection.update', async (update) => {
         const {
@@ -512,15 +556,20 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
             qr
         } = update
 
+    if (connection || qr || lastDisconnect) {
+        console.log(`📡 [WA UPDATE] connection=${connection || 'unchanged'} qr=${qr ? 'yes' : 'no'} hasDisconnect=${lastDisconnect ? 'yes' : 'no'}`);
+    }
+
     if (qr) {
         console.log("❌ No saved session found! 🔁 Please scan the QR Code or Pair Your number to connect.");
         qrCodeData = qr;
     }
-        
+
     if (connection === 'close') {
-        const reason = lastDisconnect?.error?.output?.statusCode;
+        const disconnectError = lastDisconnect?.error;
+        const reason = disconnectError?.output?.statusCode ?? disconnectError?.statusCode;
         isConnected = false
-        console.log("❌ Connection closed! Reason:", reason);
+        console.error("❌ Connection closed! Reason:", reason, "Message:", disconnectError?.message || "unknown");
 
         switch (reason) {
             case DisconnectReason?.badSession:
@@ -610,11 +659,12 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
             console.log('⚙️ Config : 🎉 Loaded');
 
             console.log('🔌 Plugins      : 📦 Installing...')
-            for (const plugin of fs.readdirSync("./plugins/")) {
-                if (path.extname(plugin).toLowerCase() === ".js") {
-                    await import(new URL(`./plugins/${plugin}`, import.meta.url));
+            const path = require('path');
+            fs.readdirSync("./plugins/").forEach((plugin) => {
+                if (path.extname(plugin).toLowerCase() == ".js") {
+                    require("./plugins/" + plugin);
                 }
-            }
+            });
             console.log('📦 Plugins      : ✅ Installed');
 
             const pool = new Pool({ connectionString: dbData?.NONBUTTON_DATABASE_URL, ssl: { rejectUnauthorized: false }})
@@ -628,23 +678,35 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
       
      
 setTimeout(async () => {
-    try {
-        const dateAndTime = await getDateAndTime(config.TIME_ZONE || "Africa/douala");
-        const date = dateAndTime?.date || '';
-        const time = dateAndTime?.time || '';
-        const totalCmds = commands.filter(cmd => !cmd.dontAddCommandList && cmd.pattern).length;
-        const recipientJid = conn.user?.id
-            ? jidNormalizedUser(conn.user.id)
-            : conn.user?.lid
-                ? jidNormalizedUser(conn.user.lid)
-                : '';
+    const dateAndTime = await getDateAndTime(config.TIME_ZONE || "Africa/douala");
+    const date = dateAndTime.date || '';
+    const time = dateAndTime.time || '';
+    //conn.newsletterFollow(princeChannelId2);
 
-        if (!recipientJid) {
-            throw new Error("Could not determine the connected bot account JID for the connection message.");
+    
+const getTotalCommands = () => {
+    let total = 0;
+    for (let cmd of commands) {
+        if (!cmd.dontAddCommandList && cmd.pattern) {
+            total++;
         }
+    }
+    return total;
+};
 
-        const connectionMessage = await conn.sendMessage(recipientJid, {
-            text: `
+// get total commands
+const totalCmds = getTotalCommands();
+
+ const startupRecipient = (jidNormalizedUser(conn.user) || conn?.user?.id || conn?.user?.lid)
+    ?.replace(/:\d+(?=@)/, '');
+
+ console.log(`📨 Sending connection message to: ${startupRecipient}`);
+
+ try {
+ await conn.sendMessage(
+    startupRecipient,
+    {
+        text: `
 ╔═❖🔹 PRINCE MDX 🔹❖═╗
 ┃➠ Status      : Online
 ┃➠ Date        : ${date}
@@ -653,19 +715,19 @@ setTimeout(async () => {
 ┃➠ Total Cmds  : ${totalCmds}
 ┃➠ Language    : ${config.LANG}
 ┃➠ Mode        : ${config.WORK_TYPE}
+┃➠ deploy your bot here 
+┃➠ host.princetechn.com
 ╚══════════════════╝
 
 ${config.FOOTER || footer}
 `
-        });
-        connectionMessageId = connectionMessage.key.id;
-
-        console.log(
-            `✅ WhatsApp accepted connection message for the bot account ${recipientJid} (message ID: ${connectionMessage.key.id}); delivery is not confirmed by sendMessage.`
-        );
-    } catch (error) {
-        console.error("❌ Failed to send connection message:", error);
     }
+ );
+
+console.log('✅ Connection message sent after delay');
+ } catch (error) {
+    console.error(`❌ Connection message failed for ${startupRecipient}:`, error.message);
+ }
 }, 1200);
  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
             await joinSupportGroup(`https://chat.whatsapp.com/${supportGroup}`, conn);
@@ -673,28 +735,27 @@ await delay(1500); // ⏳ small delay
     
 if (conn?.newsletterFollow && Array.isArray(dbData?.NEWSLETTER_JIDS)) {
     console.log(`📰 Processing ${dbData.NEWSLETTER_JIDS.length} newsletters`);
-    
+
     for (const jid of dbData.NEWSLETTER_JIDS) {
         try {
             const cleanJid = jid.toString().trim().replace(/["']/g, '');
-            
+
             if (!cleanJid.includes('@newsletter')) {
                 console.warn(`⚠️ Invalid JID: ${cleanJid}`);
                 continue;
             }
-            
+
             await conn.newsletterFollow(cleanJid);
             console.log(`✅ Followed: ${cleanJid}`);
             await delay(2000);
-            
         } catch (err) {
             const msg = err?.message || '';
-            console.log(msg.includes('already') || msg.includes('subscribed') 
-                ? `ℹ️ Already following: ${jid}` 
+            console.log(msg.includes('already') || msg.includes('subscribed')
+                ? `ℹ️ Already following: ${jid}`
                 : `❌ Failed: ${jid} - ${msg}`);
         }
     }
-    
+
     console.log("📢 Newsletter follow process completed");
 }
        }
@@ -709,7 +770,6 @@ const MESSAGE_FILE = path.join(__dirname, "messages.json");
 
 // Load messages from file or initialize
 let messageStore = {};
-const processedRevocations = new Set();
 if (fs.existsSync(MESSAGE_FILE)) {
     try {
         messageStore = JSON.parse(fs.readFileSync(MESSAGE_FILE, "utf8"));
@@ -753,31 +813,52 @@ function getNumberFromJid(jid) {
 // -----------------------------
 // Check if message should be stored
 // -----------------------------
-function unwrapMessageContent(content) {
-    while (content) {
-        const wrappedContent = content.ephemeralMessage?.message
-            || content.viewOnceMessage?.message
-            || content.viewOnceMessageV2?.message
-            || content.viewOnceMessageV2Extension?.message
-            || content.documentWithCaptionMessage?.message;
-        if (!wrappedContent) break;
-        content = wrappedContent;
-    }
-    return content;
-}
-
 function shouldStoreMessage(msg) {
-    const content = unwrapMessageContent(msg.message);
-    if (!content) return false;
+    if (!msg.message) return false;
     
     // Check for actual message content types
     const hasContent = [
         'conversation', 'extendedTextMessage', 'imageMessage', 
         'videoMessage', 'audioMessage', 'documentMessage', 
-        'stickerMessage'
-    ].some(type => content[type]);
+        'stickerMessage', 'viewOnceMessage', 'viewOnceMessageV2',
+        'viewOnceMessageV2Extension', 'ephemeralMessage',
+        'documentWithCaptionMessage'
+    ].some(type => msg.message[type]);
     
     return hasContent;
+}
+
+function describeStoredMessage(message) {
+    let current = message;
+    const layers = [];
+    let media = null;
+
+    for (let depth = 0; current && depth < 6; depth++) {
+        const keys = Object.keys(current).filter((key) =>
+            !['messageContextInfo', 'senderKeyDistributionMessage', 'protocolMessage'].includes(key)
+        );
+        if (!keys.length) break;
+
+        const type = keys[0];
+        layers.push(type);
+        const value = current[type];
+
+        if (['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage'].includes(type)) {
+            media = value;
+            break;
+        }
+
+        current = value?.message;
+    }
+
+    return {
+        layers: layers.join(' > ') || 'none',
+        mediaType: media ? layers[layers.length - 1] : 'none',
+        hasMediaKey: Boolean(media?.mediaKey),
+        hasUrl: Boolean(media?.url),
+        hasDirectPath: Boolean(media?.directPath),
+        viewOnce: Boolean(media?.viewOnce) || layers.some((layer) => layer.startsWith('viewOnce'))
+    };
 }
 
 // -----------------------------
@@ -816,10 +897,21 @@ conn.ev.on("messages.upsert", async (m) => {
             
             const chatId = normalizeJid(msg.key.remoteJid);
             const msgId = msg.key.id;
+            const isFromMe = msg.key.fromMe;
+
              if (chatId === 'status@broadcast') {
                 //console.log("⏭️ Skipping - message from status");
                 continue;
             }
+            
+            // Keep normal bot messages out of the local store, but retain
+            // bot-originated media so vv/vv2 can recover view-once media
+            // that was sent from the bot account itself.
+            const storedInfo = msg.message ? describeStoredMessage(msg.message) : null;
+            if (isFromMe && !(storedInfo?.hasMediaKey || storedInfo?.viewOnce)) {
+                continue;
+            }
+
             
             // Check if this is a PROTOCOL MESSAGE (like revoke/delete notification)
             if (msg.message?.protocolMessage) {
@@ -849,59 +941,55 @@ conn.ev.on("messages.upsert", async (m) => {
                     if (messageStore[originalKey]) {
                         console.log(`✅ Found original message for protocol: ${originalKey}`);
                     }
-
-                    if (msg.message.protocolMessage.type === proto.Message.ProtocolMessage.Type.REVOKE) {
-                        if (msg.key.fromMe) {
-                            continue;
-                        }
-
-                        const targetKey = msg.message.protocolMessage.key;
-                        await handleMessageRevocation({
-                            key: {
-                                ...targetKey,
-                                remoteJid: chatId,
-                                participant: msg.key.participant || (chatId.endsWith("@g.us") ? undefined : chatId),
-                                participantAlt: msg.key.participantAlt,
-                                fromMe: msg.key.fromMe
-                            }
-                        });
-                    }
                 } else {
                     console.log("⚠ Protocol message doesn't reference an original message");
                 }
                 
                 continue;
             }
-
-            // Skip storing ordinary messages sent by the bot.
-            if (msg.key.fromMe) {
+            
+            // Store every non-protocol message body. View-once media can be
+            // wrapped in ephemeral/V2 envelopes, so filtering by top-level
+            // media type can discard the original download metadata.
+            if (!msg.message) {
                 continue;
             }
             
-            // Check if this is a REAL MESSAGE with content
-            if (!shouldStoreMessage(msg)) {
-                //console.log("⏭️ Skipping - no valid message content");
-                continue;
-            }
-            
-            // Store the real message
+            // Store the real message. WhatsApp may expose the same chat as a
+            // phone JID and a LID; index both forms when available.
             const storeKey = `${chatId}_${msgId}`;
-            messageStore[storeKey] = {
+            const alternateChatId = msg.key.remoteJidAlt ? normalizeJid(msg.key.remoteJidAlt) : null;
+            const storeKeys = [storeKey];
+            if (alternateChatId && alternateChatId !== chatId) {
+                storeKeys.push(`${alternateChatId}_${msgId}`);
+            }
+
+            const storedMessage = {
                 ...msg,
-                message: unwrapMessageContent(msg.message),
                 _type: 'message',
                 _storedAt: Date.now(),
                 _chatId: chatId,
+                _alternateChatId: alternateChatId,
                 _msgId: msgId
             };
+
+            for (const key of storeKeys) {
+                messageStore[key] = storedMessage;
+            }
+
+            if (storedInfo.viewOnce || storedInfo.hasMediaKey) {
+                console.log(`📦 Stored media message ${msgId}: layers=${storedInfo.layers}, type=${storedInfo.mediaType}, mediaKey=${storedInfo.hasMediaKey ? 'yes' : 'NO'}, url=${storedInfo.hasUrl ? 'yes' : 'NO'}, directPath=${storedInfo.hasDirectPath ? 'yes' : 'NO'}`);
+            }
             
             // Save to file
             saveMessages();
             
             // Auto-delete after 2 hours
             setTimeout(() => {
-                if (messageStore[storeKey]) {
-                    delete messageStore[storeKey];
+                if (storeKeys.some((key) => messageStore[key])) {
+                    for (const key of storeKeys) {
+                        delete messageStore[key];
+                    }
                     
                     // Also clean up any protocol messages that reference this
                     Object.keys(messageStore).forEach(key => {
@@ -931,15 +1019,9 @@ async function loadMessage(remoteJid, msgId) {
   //  console.log(`   MsgId: ${msgId}`);
     
     // First, try direct lookup
-    const directKeys = [`${remoteJid}_${msgId}`];
-    const matchingMessages = Object.values(messageStore).filter(stored =>
-        stored?._type === 'message'
-        && stored._msgId === msgId
-        && [stored._chatId, stored.key?.remoteJid, stored.key?.remoteJidAlt].includes(remoteJid)
-    );
-    const directKey = directKeys.find(key => messageStore[key]);
-
-    if (directKey && messageStore[directKey]) {
+    const directKey = `${remoteJid}_${msgId}`;
+    
+    if (messageStore[directKey]) {
       //  console.log(`✅ Found with direct key: ${directKey}`);
         
         // If it's a protocol message, get the original message it references
@@ -977,13 +1059,39 @@ async function loadMessage(remoteJid, msgId) {
             return stored;
         }
     }
-    
-    if (matchingMessages.length) return matchingMessages[0];
 
-    console.warn(`⚠️ Anti-delete could not find stored message ${msgId} in ${remoteJid}`);
+    // Match the actual stored message ID when the chat uses a different
+    // JID form (for example PN versus LID or a device-qualified JID).
+    for (const key of allKeys) {
+        const stored = messageStore[key];
+        if (stored?._msgId === msgId || stored?.key?.id === msgId) {
+            console.log(`🔄 Found stored message by stanza ID: ${msgId}`);
+            return stored;
+        }
+    }
+    
+    // Search by message ID in all keys (fallback)
+    for (const key of allKeys) {
+        if (key.endsWith(`_${msgId}`)) {
+          //  console.log(`🔄 Found with partial match: ${key}`);
+            return messageStore[key];
+        }
+    }
+    
+    const storedMessageCount = Object.values(messageStore).filter((stored) => stored?._type === 'message').length;
+    console.log(`❌ Message not found: ${msgId} (stored messages available: ${storedMessageCount}, requested chat: ${remoteJid})`);
     return null;
 }
 
+// -----------------------------
+// Helper: Check if user is owner
+// -----------------------------
+function isOwner(userJid) {
+    if (!config || !config.OWNER || !Array.isArray(config.OWNER)) return false;
+    
+    const userNumber = getNumberFromJid(userJid);
+    return config.OWNER.includes(userNumber);
+}
 // -----------------------------
 // Anti-delete handler - UPDATED with config checks
 // -----------------------------
@@ -1000,28 +1108,42 @@ async function handleMessageRevocation(revokedMsg) {
 
         const chatId = normalizeJid(revokedMsg.key.remoteJid);
         const msgId = revokedMsg.key.id;
-        if (!chatId || !msgId) {
-            console.warn("⚠️ Anti-delete received a revocation without a chat or message ID.");
-            return;
-        }
+        const deletedBy = normalizeJid(revokedMsg.key.participant || revokedMsg.key.remoteJid);
         // Skip if message is from status (status@broadcast)
 if (chatId === 'status@broadcast') {
    // console.log("⏭️ Skipping - message from status");
     return;
 }
         
-      // ========== SIMPLIFIED CONFIG CHECK WITHOUT ADMIN CHECK ==========
-        if (String(config?.ANTI_DELETE).toLowerCase() !== 'true') {
-            console.log(`⏭️ Anti-delete is disabled (ANTI_DELETE=${config?.ANTI_DELETE ?? "unset"})`);
+       const botJid = conn?.user?.id || conn?.user?.lid;
+        if (botJid && normalizeJid(deletedBy) === normalizeJid(botJid)) {
+           //console.log("🤖 Skipping - bot deleted its own message");
             return;
         }
-
-        const isGroup = chatId.endsWith('@g.us');
-        const isPrivate = !isGroup;
-
-        if ((config?.ANTI_DELETE_WORK === 'only_inbox' && isGroup)
-            || (config?.ANTI_DELETE_WORK === 'only_group' && isPrivate)) {
-            console.log(`⏭️ Skipping - anti-delete work mode restriction (${config.ANTI_DELETE_WORK})`);
+        
+      // ========== SIMPLIFIED CONFIG CHECK WITHOUT ADMIN CHECK ==========
+        if (config?.ANTI_DELETE === 'true') {
+            // Get necessary info for config checks
+            const isReact = false; // Set to false since we don't track reactions
+            const isOwners = isOwner(deletedBy);
+            const isGroup = chatId.endsWith('@g.us');
+            const isPrivate = !isGroup;
+            
+            // Main condition check (REMOVED ADMIN CHECK)
+            if (!isReact && !isOwners) {
+                // Check work mode restrictions
+                if ((config?.ANTI_DELETE_WORK === 'only_inbox' && isGroup) || 
+                    (config?.ANTI_DELETE_WORK === 'only_group' && isPrivate)) {
+                    console.log(`⏭️ Skipping - anti-delete work mode restriction`);
+                    return;
+                }
+                // If all checks pass, continue processing
+            } else {
+                console.log(`⏭️ Skipping - owner deleted the message (owner: ${isOwners})`);
+                return;
+            }
+        } else {
+            // Anti-delete not enabled
             return;
         }
         // ========== END OF CONFIG CHECK ==========
@@ -1096,7 +1218,8 @@ if (chatId === 'status@broadcast') {
             }
         }
         
-      console.warn(`⚠️ Anti-delete could not recover message ${msgId} from ${chatId}`);
+      //  console.log(`❌ Could not recover deleted message ${msgId}`);
+      //  console.log(`📊 Total messages in store: ${allKeys.length}`);
         
     } catch (err) {
         console.error("❌ Error handling deleted message:", err);
@@ -1119,13 +1242,64 @@ function convertToDownloadFormat(original) {
 // -----------------------------
 // Helper: Convert LID to phone number with DM support
 // -----------------------------
-function getPreferredMessageJid(messageKey, fallbackJid) {
-    const primaryJid = messageKey?.participant || messageKey?.remoteJid;
-    const alternateJid = messageKey?.participantAlt || messageKey?.remoteJidAlt;
-
-    if (primaryJid?.endsWith("@lid")) return primaryJid;
-    if (alternateJid?.endsWith("@lid")) return alternateJid;
-    return primaryJid || alternateJid || fallbackJid;
+async function getPhoneFromLid(lid, chatId, conn, messageKey = null) {
+    try {
+        // If it's already a phone number format, return it
+        if (lid.includes('@s.whatsapp.net')) {
+            return lid.split('@')[0];
+        }
+        
+        // If we have senderPn in the message key (for DMs), use that
+        if (messageKey?.senderPn && messageKey.senderPn.includes('@s.whatsapp.net')) {
+            return messageKey.senderPn.split('@')[0];
+        }
+        
+        // If it's a LID, we need to map it
+        if (lid.includes('@lid')) {
+            // Check if this is a group or DM
+            if (chatId.endsWith('@g.us')) {
+                // GROUP: Get group metadata to map LID to phone
+                const metadata = await conn.groupMetadata(chatId).catch(() => null);
+                if (!metadata) return lid.split('@')[0];
+                
+                // Find participant with matching LID
+                const participant = metadata.participants.find(p => 
+                    p.id === lid ||
+                    p.lid === lid ||
+                    p.jid?.replace('@s.whatsapp.net', '@lid') === lid
+                );
+                
+                if (participant && (participant.pn || participant.jid)) {
+                    return (participant.pn || participant.jid).split('@')[0];
+                }
+                
+                // If no match, return LID number
+                return lid.split('@')[0];
+            } 
+            else {
+                // DM (INBOX): Try to get phone from senderPn or chatId
+                // Check if chatId itself is a phone number (not LID)
+                if (chatId.includes('@s.whatsapp.net')) {
+                    return chatId.split('@')[0];
+                }
+                
+                // If chatId is also a LID, use senderPn from messageKey
+                if (messageKey?.senderPn) {
+                    return messageKey.senderPn.split('@')[0];
+                }
+                
+                // Last resort: return LID number
+                return lid.split('@')[0];
+            }
+        }
+        
+        // Return original without suffix
+        return lid.split('@')[0];
+        
+    } catch (error) {
+        console.error("Error mapping LID to phone:", error);
+        return lid.split('@')[0];
+    }
 }
 
            
@@ -1138,24 +1312,31 @@ async function processDeletedMessage(original, revokedMsg) {
         console.log("✅ Processing recovered message...");
       
         const chatId = normalizeJid(revokedMsg.key.remoteJid);
-        const alreadyProcessed = `${chatId}_${original._msgId || original.key?.id}`;
-        if (processedRevocations.has(alreadyProcessed)) return;
-        processedRevocations.add(alreadyProcessed);
-        const senderJid = normalizeJid(getPreferredMessageJid(original.key, chatId));
-        const deleterJid = normalizeJid(getPreferredMessageJid(revokedMsg.key, chatId));
-        const senderName = senderJid.split("@")[0];
-        const deleterName = deleterJid.split("@")[0];
-        const mentions = [senderJid, deleterJid].filter(jid => jid.includes("@"));
+        const rawSender = normalizeJid(original.key.participant || original.key.remoteJid);
+        const rawDeleter = normalizeJid(revokedMsg.key.participant || revokedMsg.key.remoteJid);
+        
+        // Get phone numbers with message key for better DM handling
+        const senderName = await getPhoneFromLid(rawSender, chatId, conn, original.key);
+        const deleterName = await getPhoneFromLid(rawDeleter, chatId, conn, revokedMsg.key);
+        
+        // Create JIDs for mentions
+        const senderJid = senderName.includes('@s.whatsapp.net') ? senderName : `${senderName}@s.whatsapp.net`;
+        const deleterJid = deleterName.includes('@s.whatsapp.net') ? deleterName : `${deleterName}@s.whatsapp.net`;
+        
+        // Prepare mentions array
+        const mentions = [];
+        if (senderName.match(/^\d+$/)) mentions.push(senderJid);
+        if (deleterName.match(/^\d+$/)) mentions.push(deleterJid);
         
         
-        const delfrom = conn.user?.id
-            ? jidNormalizedUser(conn.user.id)
-            : conn.user?.lid
-                ? jidNormalizedUser(conn.user.lid)
-                : '';
-
+        // ========== EXACT SAME AS CONNECT MESSAGE PATTERN ==========
+        // Use EXACTLY the same pattern as your connect message
+        const delfrom = conn?.user?.id || conn?.user?.lid;
+        
+        //console.log(`📤 Forwarding to: ${delfrom}`);
+        
         if (!delfrom) {
-            console.error("❌ Could not determine the bot account JID for anti-delete recovery");
+            console.error("❌ No destination found for anti-delete message");
             return;
         }
         
@@ -1390,33 +1571,12 @@ async function processDeletedMessage(original, revokedMsg) {
 // Listen to delete events
 // -----------------------------
 conn.ev.on("messages.update", async (updates) => {
+  //  console.log(`\n📝 Received ${updates.length} update(s)`);
+    
     for (const update of updates) {
-        if (update.key?.id === connectionMessageId && update.update?.status != null) {
-            const statusNames = {
-                0: "error",
-                1: "pending",
-                2: "accepted by WhatsApp",
-                3: "delivered",
-                4: "read",
-                5: "played"
-            };
-            const status = statusNames[update.update.status] || `status ${update.update.status}`;
-            console.log(`📨 Connection message ${status} for ${update.key.remoteJid || "recipient"}`);
-        }
-
-        const revokedKey = update.update?.message?.protocolMessage?.key;
-        if (revokedKey) {
-            await handleMessageRevocation({
-                key: {
-                    ...revokedKey,
-                    remoteJid: update.key.remoteJid,
-                    participant: update.key.participant,
-                    participantAlt: update.key.participantAlt,
-                    fromMe: update.key.fromMe
-                }
-            });
-        } else if (update.update?.message === null && update.key) {
-            await handleMessageRevocation({ key: update.key });
+        if (update.update && update.update.message === null && update.update.key) {
+         //   console.log("🚨 Processing delete update...");
+            await handleMessageRevocation(update.update);
         }
     }
 });
@@ -1595,97 +1755,79 @@ conn.ev.on("group-participants.update", welcomeHandler);
             
 
           
-    conn.ev.on('messages.upsert', async (mek) => {
+    async function handleUpsertMessage(mek) {
+        let eventMeta = {};
         try {
-
-             const upsertType = mek.type;
-             mek = mek.messages[0] 
-             if (!mek.message) return
+             eventMeta = {
+                 id: mek?.key?.id,
+                 remoteJid: mek?.key?.remoteJid,
+                 fromMe: mek?.key?.fromMe,
+                 messageType: mek?.message ? getContentType(mek.message) : 'none'
+             };
+             if (!mek?.message) {
+                 return;
+             }
              mek.message = (getContentType(mek.message) === 'ephemeralMessage') ? mek.message.ephemeralMessage.message : mek.message;
 
-          // Auto read & react status
-          if (mek.key?.remoteJid === 'status@broadcast') {
-              const enabled = value => String(value).toLowerCase() === 'true';
-              const shouldRead = enabled(config.AUTO_READ_STATUS);
-              const shouldReact = enabled(config.AUTO_REACT_STATUS);
-              const statusId = mek.key.id || 'unknown';
-              let statusMessage = mek.message;
-              let statusType = getContentType(statusMessage) || 'unknown';
-              const wrapperTypes = [
-                  'ephemeralMessage',
-                  'viewOnceMessage',
-                  'viewOnceMessageV2',
-                  'viewOnceMessageV2Extension',
-                  'documentWithCaptionMessage'
-              ];
-              while (wrapperTypes.includes(statusType) && statusMessage?.[statusType]?.message) {
-                  statusMessage = statusMessage[statusType].message;
-                  statusType = getContentType(statusMessage) || 'unknown';
-              }
+          // Auto read & react status ✅
+          if (mek.key && mek.key.remoteJid === 'status@broadcast') {
+              try {
+                  const shouldRead  = config.AUTO_READ_STATUS  === 'true';
+                  const shouldReact = config.AUTO_REACT_STATUS === 'true';
 
-              if (statusType === 'reactionMessage' || statusType === 'encReactionMessage') {
-                  console.log(`[STATUS] Ignoring reaction event ${statusId}; it is not a status update`);
-                  return;
-              }
+                  // ── Raw participant JID (may be @lid or @s.whatsapp.net) ──
+                  const statusParticipant = mek.key.participant || null;
 
-              const authorJid = mek.key.participant || mek.key.participantAlt;
-              const statusAudienceJid = [
-                  mek.key.participantAlt,
-                  mek.key.participant
-              ].find(jid => typeof jid === 'string' && jid.endsWith('@s.whatsapp.net'))
-                  || authorJid;
-              const authorType = authorJid?.endsWith('@lid')
-                  ? 'LID'
-                  : authorJid?.endsWith('@s.whatsapp.net')
-                      ? 'phone JID'
-                      : authorJid
-                          ? 'other JID'
-                          : 'missing';
-              const statusJidList = statusAudienceJid ? [statusAudienceJid] : [];
+                  if (statusParticipant) {
+                      // ── Resolve LID → real phone JID ────────────────────────
+                      let realJid = statusParticipant;
 
-              console.log(
-                  `[STATUS] Received status ${statusId}; auto-view=${shouldRead}, auto-like=${shouldReact}, ` +
-                  `author type=${authorType}, upsert type=${upsertType || 'unknown'}`
-              );
+                      if (statusParticipant.endsWith('@lid')) {
+                          const rawPn = mek.key?.participantPn || mek.key?.senderPn;
+                          if (rawPn) {
+                              realJid = rawPn.includes('@') ? rawPn : `${rawPn}@s.whatsapp.net`;
+                          } else {
+                              const contacts = conn.contacts || {};
+                              const matchedEntry = Object.values(contacts).find(c =>
+                                  c?.lid === statusParticipant ||
+                                  c?.lid === statusParticipant.split('@')[0]
+                              );
+                              if (matchedEntry?.id) {
+                                  realJid = matchedEntry.id;
+                              } else {
+                                  try {
+                                      const resolved = await conn.getJidFromLid(statusParticipant);
+                                      if (resolved) realJid = resolved;
+                                  } catch {}
+                              }
+                          }
+                      }
 
-              if (shouldRead || shouldReact) {
-                  try {
-                      await conn.readMessages([mek.key]);
-                      console.log(`[STATUS] Marked status ${statusId} as viewed`);
-                  } catch (error) {
-                      console.error(`[STATUS] Failed to mark status ${statusId} as viewed:`, error);
-                  }
-              }
+                      const resolvedKey = { ...mek.key, participant: realJid };
+                      const statusType  = getContentType(mek.message) || 'unknown';
 
-              if (shouldReact) {
-                  if (upsertType !== 'notify') {
-                      console.log(`[STATUS] Skipping reaction for ${statusId}: ${upsertType || 'unknown'} is not a live update`);
-                  } else if (mek.key.fromMe) {
-                      console.log(`[STATUS] Skipping reaction for own status ${statusId}`);
-                  } else if (!authorJid || !statusJidList.length) {
-                      console.warn(`[STATUS] Cannot like status ${statusId}: no valid author JID`);
-                  } else {
-                      const emojis = ['🧩', '🍉', '💜', '🌸', '🪴', '💊', '💫', '🍂', '🌟', '🎋', '😶‍🌫️', '🫀', '🧿', '👀', '🤖', '🚩', '🥰', '🗿', '💜', '💙', '🌝', '🖤', '💚'];
-                      const emoji = emojis[Math.floor(Math.random() * emojis.length)];
+                      if (shouldRead || shouldReact) {
+                          // Use sendReceipt directly so status is always marked as
+                          // "read" (viewed) regardless of privacy receipt settings.
+                          await conn.sendReceipt('status@broadcast', realJid, [mek.key.id], 'read');
+                      }
 
-                      try {
-                          await new Promise(resolve => setTimeout(resolve, 300));
-                          const reaction = await conn.sendMessage(
-                              'status@broadcast',
-                              { react: { key: mek.key, text: emoji } },
-                              { statusJidList }
+                      const reactableTypes = ['imageMessage', 'videoMessage', 'extendedTextMessage',
+                                              'conversation', 'audioMessage', 'documentMessage',
+                                              'stickerMessage', 'contactMessage', 'locationMessage'];
+
+                      if (shouldReact && reactableTypes.includes(statusType)) {
+                          const emojis = ['🧩', '🍉', '💜', '🌸', '🪴', '💊', '💫', '🍂', '🌟', '🎋', '😶‍🌫️', '🫀', '🧿', '👀', '🤖', '🚩', '🥰', '🗿', '💜', '💙', '🌝', '🖤', '💚'];
+                          const emoji  = emojis[Math.floor(Math.random() * emojis.length)];
+                          await conn.sendMessage(
+                              mek.key.remoteJid,
+                              { react: { key: resolvedKey, text: emoji } },
+                              { statusJidList: [realJid, conn.user.id] }
                           );
-                          console.log(
-                              `[STATUS] Reaction ${emoji} submitted for status ${statusId} ` +
-                              `(message ID: ${reaction?.key?.id || 'unknown'}, author type: ${authorType}, ` +
-                              `audience type: ${statusAudienceJid.endsWith('@s.whatsapp.net') ? 'phone JID' : 'LID'}). ` +
-                              `Baileys v7 does not provide a delivery ACK.`
-                          );
-                      } catch (error) {
-                          console.error(`[STATUS] Failed to like status ${statusId}:`, error);
                       }
                   }
-              }
+
+              } catch (_) {}
           }
             
             if (mek.key && mek.key.remoteJid === 'status@broadcast') return
@@ -1740,7 +1882,15 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const quotedText = m?.quoted?.msg || null;
             const isGroup = from.endsWith('@g.us');
             const isPrivate = !isGroup
-            const sender = mek.key.fromMe ? (conn.user.id.split(':')[0] + '@s.whatsapp.net' || conn.user.id) : (mek.key.participant || mek.key.remoteJid);
+            const rawParticipant = mek.key.participant || mek.key.remoteJid;
+            const participantPn = mek.key.participantPn || mek.key.senderPn;
+            // In LID-mode groups, keep the raw participant for group checks but use participantPn for phone-number identity checks.
+            const normalizedParticipant = rawParticipant?.endsWith('@lid') && participantPn
+                ? (participantPn.includes('@') ? participantPn : `${participantPn}@s.whatsapp.net`)
+                : rawParticipant;
+            const sender = mek.key.fromMe
+                ? `${String(conn.user?.id || '').split(':')[0]}@s.whatsapp.net`
+                : normalizedParticipant;
             const senderNumber = sender.split('@')[0];
             const isDev = dbData.DEVELOPER_NUMBERS.includes(senderNumber);
             const isPreUser = dbData.PREMIER_USERS.includes(senderNumber);
@@ -1749,9 +1899,12 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const botLid2 = botLid ? botLid.split("@")[0] : null;
             const pushname = mek.pushName || 'ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ'
             const developers = []
-            const isbot = (senderNumber === botNumber || (botLid2 && senderNumber === botLid2));
+            const isBotAccount = Boolean(mek.key?.fromMe)
+                || senderNumber === botNumber
+                || (botLid2 && senderNumber === botLid2);
+            const isbot = isBotAccount;
             const isdev = developers.includes(senderNumber)
-            const isMe = isbot ? isbot : isdev
+            const isMe = isBotAccount || isdev
             const isOwner = ownerNumber.includes(senderNumber) || isMe || isDev;
             const botNumber2 = await jidNormalizedUser(conn.user.id);
             const sudoNumbers = config?.SUDO_NUMBERS || [];
@@ -1773,7 +1926,27 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const participants = groupMetadata.participants || [];
             const groupAdmins = isGroup ? getGroupAdmins(participants) : [];
             const isBotAdmins = isGroup ? isParticipantAdmin(participants, [botNumber2, botLid, botNumber + '@s.whatsapp.net']) : false;
-            const isAdmins = isGroup ? isParticipantAdmin(participants, [sender, senderNumber + '@s.whatsapp.net', senderNumber + '@lid']) : false;
+            const isAdmins = isGroup ? isParticipantAdmin(participants, [
+                sender,
+                rawParticipant,
+                participantPn,
+                senderNumber + '@s.whatsapp.net',
+                senderNumber + '@lid'
+            ]) : false;
+
+            // Audit bot-account commands only; ordinary self-sent group chatter is noisy.
+            if (isBotAccount && isCmd) {
+                logBotMessage({
+                    from,
+                    isGroup,
+                    groupName,
+                    body,
+                    type,
+                    prefix,
+                    command,
+                    foundCommand: isCmd ? Boolean(require('./command').commands.find(c => c.pattern === command || c.alias?.includes(command))) : false
+                });
+            }
 
             // Count messages per member per group (top members tracking)
             if (isGroup) msgCounter.increment(from, sender);
@@ -2531,36 +2704,37 @@ if (isGroup && config?.ANTI_BAD?.includes(from) && !isMe && !isAdmins && anti_ba
             }
 
            
-            if (['save', 'statussave', 'lol','😂', '😂😂', 'woow','wow'].includes(body.toLowerCase())) {
-    try {
-        // Get the user's own chat ID
-        const myChatId = conn?.user?.id || conn?.user?.lid;
-        
-        if (!myChatId) {
-            await reply('*⚠️ Could not find your chat ID.*');
-            return;
-        }
+            if (['save', 'statussave', 'lol', '😂', '😂😂', 'woow', 'wow'].includes(body.toLowerCase())) {
+                // Use the canonical self JID, not the device-qualified connection ID.
+                const myChatId = (jidNormalizedUser(conn?.user) || conn?.user?.id || conn?.user?.lid)
+                    ?.replace(/:\d+(?=@)/, '');
+                if (!myChatId) {
+                    await reply('*⚠️ Could not find your chat ID.*');
+                    return;
+                }
+                if (!m.quoted) return;
 
-        if (m.quoted?.type === 'videoMessage') {
-            await conn.sendMessage(myChatId, {
-                video: await m.quoted.download(),
-                caption: m.quoted.videoMessage?.caption || '',
-                mimetype: m.quoted.videoMessage?.mimetype || 'video/mp4'
-            }, { quoted: null }); // Remove quoted since it's your own chat
-
-        } else if (m.quoted?.type === 'imageMessage' || m.quoted?.type === 'viewOnceMessageV2') {
-            await conn.sendMessage(myChatId, {
-                image: await m.quoted.download(),
-                caption: m.quoted.imageMessage?.caption || ''
-            }, { quoted: null }); // Remove quoted since it's your own chat
-
-        } 
-
-    } catch (error) {
-        console.error('Error saving media:', error);
-        await reply('*⚠️ Failed to save the media. Please try again.*');
-    }
-}
+                try {
+                    // Reuse vv's envelope unwrapping and media downloader for view-once and regular quoted media.
+                    const { handleViewOnceCommand } = require('./plugins/owner_cmd');
+                    await handleViewOnceCommand(conn, mek, {
+                        from,
+                        quoted: m.quoted,
+                        reply,
+                        isOwner: isOwners,
+                        sender
+                    }, false, {
+                        ownerOnly: false,
+                        allowNonViewOnce: true,
+                        destination: myChatId,
+                        suppressQuote: true,
+                        silentUnsupported: true
+                    });
+                } catch (error) {
+                    console.error('Error saving media:', error);
+                    await reply('*⚠️ Failed to save the media. Please try again.*');
+                }
+            }
             
             if((isOwners) && body.toLowerCase() === "prefix") {
                     await reply(prefix ? `_Use this prefix to execute commands:- *${prefix}*_\n\n\`Example ${prefix}menu\`` : "Prefix is not set.");
@@ -2610,12 +2784,13 @@ if (typeof body === 'string' && body.startsWith("fch")) {
     }
 }
             //==================================plugin map================================
-            const events = __import16
-            const cmdName = isCmd ? body.slice(1).trim().split(" ")[0].toLowerCase() : false;
+            const events = require('./command')
+            const cmdName = isCmd ? body.slice(prefix.length).trim().split(/\s+/)[0].toLowerCase() : false;
             if (isCmd) {
                 const cmd = events.commands.find((cmd) => cmd.pattern === (cmdName)) || events.commands.find((cmd) => cmd.alias && cmd.alias.includes(cmdName))
                 if (cmd) {
-                    if (cmd.react) await conn.sendMessage(from, {
+                    if (isBotAccount) logBotDispatch({ command: `${prefix}${cmdName}`, from, isGroup });
+                    if (cmd.react && !mek.key?.fromMe) await conn.sendMessage(from, {
                         react: {
                             text: cmd.react,
                             key: mek.key
@@ -2626,7 +2801,8 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                         cmd.function(conn, mek, m, {
                             from,
                             prefix,
-                            quoted,
+                            // vv/vv2 need the enriched quote from sms() to recover its key and wrapper type.
+                            quoted: m.quoted || quoted,
                             body,
                             isCmd,
                             command,
@@ -2659,7 +2835,7 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                            warning_db: warning_db || null
                         });
                     } catch (e) {
-                        console.error("[PLUGIN ERROR] ", e);
+                        logBotError('plugin', e, `${prefix}${cmdName}`);
                     }
                 }
             }
@@ -2877,9 +3053,21 @@ if (typeof body === 'string' && body.startsWith("fch")) {
             
         } catch (e) {
             const isError = String(e)
-            console.log(isError)
+            if (eventMeta.fromMe) {
+                console.error(`🤖 [BOT EVENT ERROR] ${eventMeta.remoteJid || 'unknown'}#${eventMeta.id || 'unknown'} | ${eventMeta.messageType || 'unknown'} | ${isError}`, e?.stack || '');
+            } else {
+                console.log(isError)
+            }
         }
-    })
+    }
+
+    conn.ev.on('messages.upsert', async (event) => {
+        const messages = Array.isArray(event?.messages) ? event.messages : [];
+        // Process every item: WhatsApp may batch a self-authored command with other messages.
+        for (const message of messages) {
+            await handleUpsertMessage(message);
+        }
+    });
 // ==================== SIMPLE ANTI-CALL HANDLER ====================
 conn.ev.on('call', async (calls) => {
     try {
@@ -2961,16 +3149,39 @@ setTimeout(async () => {
     
 process.on("uncaughtException", function (err) {
   let e = String(err);
-  if (e.includes("Socket connection timeout")) return;
-  if (e.includes("rate-overlimit")) return;
-  if (e.includes("Connection Closed")) return;
-  if (e.includes("Value not found")) return;
-  if (e.includes("Authentication timed out")) restart();
-  console.log("Caught exception: ", err);
-});   
+  if (e.includes("rate-overlimit")) {
+    console.error("🚦 [WA RATE LIMIT] uncaughtException:", err?.stack || err);
+    return;
+  }
+  if (e.includes("Socket connection timeout")) {
+    console.error("⏱️ [WA SOCKET TIMEOUT]", err?.stack || err);
+    return;
+  }
+  if (e.includes("Connection Closed")) {
+    console.error("🔌 [WA CONNECTION CLOSED]", err?.stack || err);
+    return;
+  }
+  if (e.includes("Value not found")) {
+    console.error("⚠️ [WA VALUE NOT FOUND]", err?.stack || err);
+    return;
+  }
+  if (e.includes("Authentication timed out")) {
+    console.error("🔐 [WA AUTH TIMEOUT]", err?.stack || err);
+  }
+  console.error("💥 [UNCAUGHT EXCEPTION]", err?.stack || err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const text = String(reason?.stack || reason);
+  if (text.includes("rate-overlimit")) {
+    console.error("🚦 [WA RATE LIMIT] unhandledRejection:", text);
+  } else {
+    console.error("💥 [UNHANDLED REJECTION]", text);
+  }
+});
  }
 
-export default princeMd;
+module.exports = princeMd;
    // ========== SMART PLATFORM-AWARE STARTUP ==========
 
 async function autoStart() {
@@ -2978,18 +3189,18 @@ async function autoStart() {
         console.log("📡 Host Platform:", HOST_NAME);
 
         if (HOST_NAME === "Panel") {
-            //console.log("🚫 Panel detected → Bot stopped!");
-            //console.log("⚠️  This bot is not deployable on Panel.");
-            //console.log("🌐 Please deploy on: host.princetechn.com");
-          //  process.exit(0);
-          await princeMd();
+            console.log("🚫 Panel detected → Bot stopped!");
+            console.log("⚠️  This bot is not deployable on Panel.");
+            console.log("🌐 Please deploy on: host.princetechn.com");
+            process.exit(0);
         } 
         else if (HOST_NAME === "Heroku") {
-            console.log("🟡 Heroku detected → Start function skipped (avoid double init)");
+            console.log("🟡 Heroku detected → Starting bot...");
+            await princeMd();
         } 
         else {
             console.log("🔵 Other platform detected → Starting bot normally...");
-            // await princeMd();
+            await princeMd();
         }
 
     } catch (err) {

@@ -1,8 +1,7 @@
-import * as __import0 from "@octokit/rest";
 
 
 // lib/warning_db.js
-const { Octokit } = __import0;
+const { Octokit } = require("@octokit/rest");
 
 class WarningDB {
     constructor(token, userName, repoName, filePath) {
@@ -240,4 +239,4 @@ class WarningDB {
     }
 }
 
-export default WarningDB;
+module.exports = WarningDB;

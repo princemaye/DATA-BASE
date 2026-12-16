@@ -1,10 +1,5 @@
-import __import0 from "fs";
-import __import1 from "path";
-import { dirname as __pathDirname } from "node:path";
-import { fileURLToPath as __fileURLToPath } from "node:url";
-const __dirname = __pathDirname(__fileURLToPath(import.meta.url));
-const fs = __import0;
-const path = __import1;
+const fs = require('fs');
+const path = require('path');
 
 const FILE = path.join(__dirname, '../data/msg_counts.json');
 const SAVE_INTERVAL = 30000; // save every 30 seconds
@@ -60,4 +55,4 @@ function getTop(groupId, n = 5) {
 load();
 scheduleSave();
 
-export default { increment, getTop, save };
+module.exports = { increment, getTop, save };
