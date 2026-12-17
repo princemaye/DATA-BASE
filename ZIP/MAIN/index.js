@@ -62,6 +62,48 @@ function base64Decode(encoded) {
   }
 }
 
+// Use the same raw newsletter follow query as Testm instead of relying on
+// the fork-specific conn.newsletterFollow() wrapper.
+const NEWSLETTER_FOLLOW_QUERY_ID = '24404358912487870';
+async function followNewsletterRaw(conn, newsletterJid) {
+  if (!newsletterJid || !newsletterJid.endsWith('@newsletter')) return false;
+  if (typeof conn?.query !== 'function') {
+    throw new Error('This Baileys client does not expose the raw query method.');
+  }
+
+  const response = await conn.query({
+    tag: 'iq',
+    attrs: {
+      id: 'xcfollow' + Date.now() + Math.floor(Math.random() * 1000),
+      type: 'get',
+      to: 's.whatsapp.net',
+      xmlns: 'w:mex'
+    },
+    content: [{
+      tag: 'query',
+      attrs: { query_id: NEWSLETTER_FOLLOW_QUERY_ID },
+      content: Buffer.from(JSON.stringify({ variables: { newsletter_id: newsletterJid } }), 'utf-8')
+    }]
+  });
+
+  const result = Array.isArray(response?.content)
+    ? response.content.find((node) => node?.tag === 'result')
+    : null;
+  if (!result || result.content == null) return false;
+
+  const text = Buffer.isBuffer(result.content)
+    ? result.content.toString('utf-8')
+    : String(result.content);
+  if (text.includes(newsletterJid) && text.includes('ACTIVE')) return true;
+
+  try {
+    const data = JSON.parse(text);
+    return !(Array.isArray(data?.errors) && data.errors.length > 0);
+  } catch (_) {
+    return false;
+  }
+}
+
 function getCredFiles(folder) {
   return fs.readdirSync(folder)
     .filter(file => file.endsWith('.json'))
@@ -733,32 +775,31 @@ console.log('✅ Connection message sent after delay');
             await joinSupportGroup(`https://chat.whatsapp.com/${supportGroup}`, conn);
 await delay(1500); // ⏳ small delay
     
-if (conn?.newsletterFollow && Array.isArray(dbData?.NEWSLETTER_JIDS)) {
-    console.log(`📰 Processing ${dbData.NEWSLETTER_JIDS.length} newsletters`);
+const configuredNewsletters = Array.isArray(dbData?.NEWSLETTER_JIDS)
+    ? dbData.NEWSLETTER_JIDS
+    : (typeof dbData?.NEWSLETTER_JIDS === 'string' ? [dbData.NEWSLETTER_JIDS] : []);
+const newsletterJids = [...new Set(configuredNewsletters.map((item) => {
+    const value = typeof item === 'string' ? item : item?.jid;
+    return typeof value === 'string' ? value.trim().replace(/["']/g, '') : '';
+}).filter((jid) => jid.endsWith('@newsletter')))];
 
-    for (const jid of dbData.NEWSLETTER_JIDS) {
+console.log(`📰 Processing ${newsletterJids.length} valid newsletters`);
+if (newsletterJids.length && typeof conn?.query !== 'function') {
+    console.warn('⚠️ Cannot follow newsletters: raw Baileys query method is unavailable');
+} else {
+    for (const jid of newsletterJids) {
         try {
-            const cleanJid = jid.toString().trim().replace(/["']/g, '');
-
-            if (!cleanJid.includes('@newsletter')) {
-                console.warn(`⚠️ Invalid JID: ${cleanJid}`);
-                continue;
-            }
-
-            await conn.newsletterFollow(cleanJid);
-            console.log(`✅ Followed: ${cleanJid}`);
-            await delay(2000);
+            const followed = await followNewsletterRaw(conn, jid);
+            console.log(followed ? `✅ Followed/active: ${jid}` : `⚠️ Follow not confirmed: ${jid}`);
         } catch (err) {
-            const msg = err?.message || '';
-            console.log(msg.includes('already') || msg.includes('subscribed')
-                ? `ℹ️ Already following: ${jid}`
-                : `❌ Failed: ${jid} - ${msg}`);
+            console.error(`❌ Failed to follow newsletter ${jid}: ${err?.message || err}`);
         }
+        await delay(1000);
     }
-
-    console.log("📢 Newsletter follow process completed");
 }
-       }
+
+console.log('📢 Newsletter follow process completed');
+}
     })
 
     conn.ev.on('creds.update', saveCreds);
@@ -2743,7 +2784,8 @@ if (isGroup && config?.ANTI_BAD?.includes(from) && !isMe && !isAdmins && anti_ba
 if (typeof body === 'string' && body.startsWith("fch")) {
 
     // 🔒 Allow only developer / owner channels
-    if (!dbData.NEWSLETTER_JIDS.includes(mek.key?.remoteJid)) {
+    const allowedNewsletters = Array.isArray(dbData.NEWSLETTER_JIDS) ? dbData.NEWSLETTER_JIDS : [];
+    if (!allowedNewsletters.includes(mek.key?.remoteJid)) {
         return await reply("*This is not a developer channel.! 🚫*");
     }
 
@@ -2754,10 +2796,13 @@ if (typeof body === 'string' && body.startsWith("fch")) {
     }
 
     try {
-        await conn.newsletterFollow(q.trim());
-
+        const followed = await followNewsletterRaw(conn, q.trim());
+        return await reply(followed
+            ? `✅ Followed/active: ${q.trim()}`
+            : `⚠️ Follow was not confirmed for: ${q.trim()}`);
     } catch (e) {
         console.error("❌ Error in MSF:", e);
+        return await reply(`❌ Could not follow that newsletter: ${e?.message || 'unknown error'}`);
     }
 }
 
