@@ -12,12 +12,85 @@ const deneth = require('denethdev-ytmp3');
 const { igdl } = require('ruhend-scraper')
 const { File } = require('megajs');
 const axios = require('axios'); 
+const { getKeithApiBase } = require('../lib/keithApiBase');
+// Downloader integration adapted from the code supplied by KermHackTools (GitHub: Kgtech-cmr).
+const KERM_API_URL = 'https://kerm-api.vercel.app';
+const KERM_API_KEY = process.env.KERM_API_KEY || 'kerm_bIRDZaw4V-bXg-adu_f8v7Cz';
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const cheerio = require("cheerio");
 const iconv = require("iconv-lite");
 const gis = require('async-g-i-s');
+
+async function searchYoutubeFromKeithApi(query) {
+    const apiBase = await getKeithApiBase();
+    const { data } = await axios.get(
+        `${apiBase}/search/yts?query=${encodeURIComponent(query)}`,
+        { timeout: 30000 },
+    );
+    const video = data?.result?.[0];
+
+    if (!data?.status || !video?.url) {
+        throw new Error(data?.error || "No YouTube search results were returned.");
+    }
+
+    return { apiBase, video };
+}
+
+async function downloadYoutubeFromKermApi(url, kind, requestedQuality) {
+    const isAudio = kind === 'audio';
+    const endpoint = isAudio ? 'youtube-mp3' : 'youtube-video';
+    const qualities = isAudio ? ['320'] : (requestedQuality ? [requestedQuality] : ['1080', '720']);
+    let lastError = 'The Kerm API did not return a download URL.';
+
+    for (let index = 0; index < qualities.length; index++) {
+        const quality = qualities[index];
+        try {
+            const response = await axios.get(`${KERM_API_URL}/api/downloader/${endpoint}`, {
+                params: { url, quality, apikey: KERM_API_KEY },
+                timeout: 90000,
+                validateStatus: () => true,
+            });
+            const data = response.data;
+            const result = data?.result;
+            const downloadUrl = result?.download;
+
+            if (data?.success && downloadUrl) {
+                return { downloadUrl, title: result.title, quality };
+            }
+
+            lastError = data?.error?.message || data?.error || `HTTP ${response.status}`;
+        } catch (error) {
+            // Do not retain Axios config here; it contains the API key in request params.
+            lastError = error?.response?.data?.error?.message || error?.message || 'Request failed.';
+        }
+
+        if (!isAudio && index === 0) {
+            console.warn(`Kerm video ${quality}p request failed; trying 720p.`);
+        }
+    }
+
+    const safeError = String(lastError).replaceAll(KERM_API_KEY, '[redacted]');
+    throw new Error(`Kerm ${endpoint} failed: ${safeError}`);
+}
+
+async function fetchYoutubeMediaBuffer(url) {
+    const { data } = await axios.get(url, {
+        responseType: "arraybuffer",
+        timeout: 120000,
+        maxContentLength: 80 * 1024 * 1024,
+        headers: {
+            // The signed Zeta media links return 403/404 for Axios' default User-Agent.
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            Accept: "audio/*,video/*,application/octet-stream,*/*",
+        },
+    });
+    const buffer = Buffer.from(data);
+    if (!buffer.length) throw new Error("The media host returned an empty file.");
+    return buffer;
+}
+
 const mime = require('mime-types');
 let dbData = require("../lib/config");
 
@@ -233,18 +306,14 @@ cmd({
         
         if (!q) return await reply(ytMg, "❓");
 
-        let id = q.startsWith("https://") ? replaceYouTubeID(q) : null;
-
-        if (!id) {
-            const searchResults = await dy_scrap.ytsearch(q);
-            if (!searchResults?.results?.length) return await reply(notFoundMg, "📛");
-            id = searchResults.results[0].videoId;
-        }
-
-        const data = await dy_scrap.ytsearch(`https://youtube.com/watch?v=${id}`);
-        if (!data?.results?.length) return await reply(notFoundMg, "📛");
-
-        const { url, title, image, timestamp, ago, views, author } = data.results[0];
+        const { video } = await searchYoutubeFromKeithApi(q.trim());
+        const url = video.url;
+        const title = video.title || "YouTube";
+        const image = video.thumbnail || "";
+        const timestamp = video.duration || "Unknown";
+        const ago = video.published || "Unknown";
+        const views = video.views || "Unknown";
+        const author = { name: video.author?.name || video.channel?.name || "Unknown" };
 
         let info = 
 `\`${botName || "PRINCE MDX"} SONG \`\n\n` +
@@ -297,7 +366,7 @@ cmd({
     filename: __filename
 }, async (conn, m, mek, { from, q, reply }) => {
     try {
-        
+
         if (!q || !q.includes("https")) {
             return await reply(notFoundMg, "📛");
         }
@@ -306,53 +375,61 @@ cmd({
         const url = parts[0];
         const type = parts[1]?.trim().toLowerCase() || 'audio';
         const title = parts.slice(2).join(" ") || 'Unknown Title';
-        
-        const apiUrl = `https://api.princetechn.com/api/download/ytmp3?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(url)}`;
-        
-        const response = await fetch(apiUrl);
-        const result = await response.json();
-        
-        const downloadUrl = result?.result?.downloadUrl;
-            
+
+        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromKermApi(url, "audio");
+
+        let audioBuffer;
+        try {
+            audioBuffer = await fetchYoutubeMediaBuffer(downloadUrl);
+        } catch (error) {
+            // The media host can occasionally reject a signed link; request a fresh one once.
+            if (![404, 410].includes(error?.response?.status)) throw error;
+            const refreshed = await downloadYoutubeFromKermApi(url, "audio");
+            audioBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
+        }
+
         if(!downloadUrl){
             reply(downUrlNotfound, "⁉️");
             return;
         }
-            
+
         await m.react("⬆️");
-        
-        const sanitizedTitle = (result?.result?.title || title).replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
-            
+
+        const sanitizedTitle = (apiTitle || title).replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
+
         if(type === "audio"){
-            await conn.sendMessage(from, { 
-                audio: { url: downloadUrl }, 
+            await conn.sendMessage(from, {
+                audio: audioBuffer,
                 mimetype: "audio/mpeg",
                 fileName: `${sanitizedTitle}.mp3`
             }, { quoted: mek });
             await m.react("✅");
-            
+
         } else if(type === "doc"){
-            await conn.sendMessage(from, { 
-                document: { url: downloadUrl }, 
-                fileName: `${sanitizedTitle}.mp3`, 
-                mimetype: "audio/mpeg", 
-                caption: `${sanitizedTitle}\n\n> ${config.FOOTER}` 
+            await conn.sendMessage(from, {
+                document: audioBuffer,
+                fileName: `${sanitizedTitle}.mp3`,
+                mimetype: "audio/mpeg",
+                caption: `${sanitizedTitle}\n\n> ${config.FOOTER}`
             }, { quoted: mek });
             await m.react("✅");
-            
+
         } else if(type === "voice"){
-            await conn.sendMessage(from, { 
-                audio: { url: downloadUrl }, 
-                mimetype: "audio/mpeg", 
+            await conn.sendMessage(from, {
+                audio: audioBuffer,
+                mimetype: "audio/mpeg",
                 ptt: true,
                 fileName: `${sanitizedTitle}.mp3`
             }, { quoted: mek });
             await m.react("✅");
         }
-        
+
     } catch (e) {
         console.log(e);
-        await reply(errorMg, "❌");
+        const reason = e?.response?.data?.error || e?.message || "";
+        await reply(/turnstile/i.test(reason)
+            ? "⛔ The media API is requiring Turnstile verification on this request. The bot cannot bypass that challenge; check the API's permitted bot/server access or ask the API operator to allow this deployment."
+            : errorMg, "❌");
     }
 });
 
@@ -369,18 +446,14 @@ cmd({
         
         if (!q) return await reply(ytMg, "❓");
 
-        let id = q.startsWith("https://") ? replaceYouTubeID(q) : null;
-
-        if (!id) {
-            const searchResults = await dy_scrap.ytsearch(q);
-            if (!searchResults?.results?.length) return await reply(notFoundMg, "📛");
-            id = searchResults.results[0].videoId;
-        }
-
-        const data = await dy_scrap.ytsearch(`https://youtube.com/watch?v=${id}`);
-        if (!data?.results?.length) return await reply(notFoundMg, "📛");
-
-        const { url, title, image, timestamp, ago, views, author } = data.results[0];
+        const { video } = await searchYoutubeFromKeithApi(q.trim());
+        const url = video.url;
+        const title = video.title || "YouTube";
+        const image = video.thumbnail || "";
+        const timestamp = video.duration || "Unknown";
+        const ago = video.published || "Unknown";
+        const views = video.views || "Unknown";
+        const author = { name: video.author?.name || video.channel?.name || "Unknown" };
 
         let info = 
 `\`${botName || "PRINCE-MDX"} YTMP4\`\n\n` +
@@ -396,31 +469,15 @@ cmd({
             
             info += `\n${numreplyMg}\n\n` +
 ` ➠ *[1] Video Type*
-1.1  144p Quality
-1.2  360p Quality
-1.3  480p Quality
-1.4  720p Quality
-1.5  1080p Quality
+1.1  Video
 ➠ *[2] Document Type*
-2.1  144p Quality
-2.2  360p Quality
-2.3  480p Quality
-2.4  720p Quality
-2.5  1080p Quality
+2.1  Document
 
 > ${config.FOOTER}`;
 
         const numrep = [];
-        numrep.push(`1.1 ${prefix}ytmp4_dl ${url} 144 VIDEO`);
-        numrep.push(`1.2 ${prefix}ytmp4_dl ${url} 360 VIDEO`);
-        numrep.push(`1.3 ${prefix}ytmp4_dl ${url} 480 VIDEO`);
-        numrep.push(`1.4 ${prefix}ytmp4_dl ${url} 720 VIDEO`);
-        numrep.push(`1.5 ${prefix}ytmp4_dl ${url} 1080 VIDEO`);
-        numrep.push(`2.1 ${prefix}ytmp4_dl ${url} 144 DOC`);
-        numrep.push(`2.2 ${prefix}ytmp4_dl ${url} 360 DOC`);
-        numrep.push(`2.3 ${prefix}ytmp4_dl ${url} 480 DOC`);
-        numrep.push(`2.4 ${prefix}ytmp4_dl ${url} 720 DOC`);
-        numrep.push(`2.5 ${prefix}ytmp4_dl ${url} 1080 DOC`);
+        numrep.push(`1.1 ${prefix}ytmp4_dl ${url} VIDEO`);
+        numrep.push(`2.1 ${prefix}ytmp4_dl ${url} DOC`);
         const sentMsg = await conn.sendMessage(from, { image: { url: image }, caption: info }, { quoted: mek });
 
         
@@ -452,12 +509,21 @@ cmd({
             return await reply(notFoundMg, "📛");
         }
 
-        const url = q.split(" ")[0];
-        const quality = q.split(" ")[1];
-        const type = q.split(" ")[2].trim().toLowerCase() || 'doc';
-        
-        const result = await ytmp4_v2(url, quality);
-        const downloadUrl = result?.download?.url;
+        const parts = q.trim().split(/\s+/);
+        const url = parts[0];
+        // Previously saved replies may include a quality token; the API chooses quality itself.
+        const type = parts.find((part) => ["video", "doc"].includes(part.toLowerCase()))?.toLowerCase() || "doc";
+        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromKermApi(url, "video");
+
+        let videoBuffer;
+        try {
+            videoBuffer = await fetchYoutubeMediaBuffer(downloadUrl);
+        } catch (error) {
+            // Refresh signed YouTube links once if the media host rejects the first request.
+            if (![403, 404, 410].includes(error?.response?.status)) throw error;
+            const refreshed = await downloadYoutubeFromKermApi(url, "video", "720");
+            videoBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
+        }
             
             if(!downloadUrl){
                     reply(downUrlNotfound, "⁉️");
@@ -468,19 +534,22 @@ cmd({
             
         if(type === "video"){
         
-        await conn.sendMessage(from, { video: { url: downloadUrl }, caption: `${result?.result?.title || 'N/A'}\n\n> ${config.FOOTER}` }, { quoted: mek });
+        await conn.sendMessage(from, { video: videoBuffer, caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` }, { quoted: mek });
         await m.react("✅");
             
         } else if(type === "doc"){
         
-        await conn.sendMessage(from, { document: { url: downloadUrl }, fileName: `${result?.result?.title || 'N/A'}.mp4`, mimetype: "video/mp4", caption: `${result?.result?.title || 'N/A'}\n\n> ${config.FOOTER}` }, { quoted: mek });
+        await conn.sendMessage(from, { document: videoBuffer, fileName: `${apiTitle || 'YouTube Video'}.mp4`, mimetype: "video/mp4", caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` }, { quoted: mek });
         await m.react("✅");
             
         }
         
     } catch (e) {
         console.log(e);
-        await reply(errorMg, "❌");
+        const reason = e?.response?.data?.error || e?.message || "";
+        await reply(/turnstile/i.test(reason)
+            ? "⛔ The media API is requiring Turnstile verification on this request. The bot cannot bypass that challenge; check the API's permitted bot/server access or ask the API operator to allow this deployment."
+            : errorMg, "❌");
     }
 });
 

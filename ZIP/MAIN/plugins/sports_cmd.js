@@ -2,11 +2,11 @@
 const { cmd } = require("../command");
 const config = require("../config");
 const { fetchJson } = require("../lib/functions");
+const { getKeithApiBase } = require("../lib/keithApiBase");
 
 const { toBold, toSmallCaps } = require("../lib/fonts");
 const { storenumrepdata } = require("../lib/numreply-db");
 
-const SPORTS_API_BASE = "https://apisKeith.top";
 const SPORTS_IMAGE = "https://i.ibb.co/gLRMhk9p/N0r-QVLHAY0.jpg";
 
 // ============================= L A N G U A G E =============================
@@ -88,7 +88,7 @@ cmd(
                 react: { text: "⏳", key: mek.key },
             });
 
-            const data = await fetchJson(`${SPORTS_API_BASE}/bet`);
+            const data = await fetchJson(`${await getKeithApiBase()}/bet`);
 
             if (!data?.status || !data?.result?.length) {
                 await conn.sendMessage(from, {
@@ -245,7 +245,7 @@ cmd(
                 react: { text: selected.emoji, key: mek.key },
             });
 
-            const data = await fetchJson(`${SPORTS_API_BASE}/livescore`);
+            const data = await fetchJson(`${await getKeithApiBase()}/livescore`);
 
             if (!data?.status || !data?.result?.games) {
                 return reply(`❌ No match data available at the moment.`);
@@ -341,7 +341,7 @@ cmd(
                 react: { text: "⏳", key: mek.key },
             });
 
-            const data = await fetchJson(`${SPORTS_API_BASE}/football/news`);
+            const data = await fetchJson(`${await getKeithApiBase()}/football/news`);
             const items = data?.result?.data?.items;
 
             if (!Array.isArray(items) || items.length === 0) {
@@ -477,7 +477,7 @@ cmd(
             });
 
             const data = await fetchJson(
-                `${SPORTS_API_BASE}/${league.code}/scorers`,
+                `${await getKeithApiBase()}/${league.code}/scorers`,
             );
 
             if (!data?.status || !Array.isArray(data?.result?.topScorers)) {
@@ -597,7 +597,7 @@ cmd(
             });
 
             const data = await fetchJson(
-                `${SPORTS_API_BASE}/${league.code}/standings`,
+                `${await getKeithApiBase()}/${league.code}/standings`,
             );
 
             if (!data?.status || !Array.isArray(data?.result?.standings)) {
@@ -718,7 +718,7 @@ cmd(
             });
 
             const data = await fetchJson(
-                `${SPORTS_API_BASE}/${league.code}/upcomingmatches`,
+                `${await getKeithApiBase()}/${league.code}/upcomingmatches`,
             );
 
             if (
@@ -832,7 +832,7 @@ cmd(
             });
 
             const data = await fetchJson(
-                `${SPORTS_API_BASE}/${league.code}/gamehistory`,
+                `${await getKeithApiBase()}/${league.code}/matches`,
             );
 
             if (!data?.status || !Array.isArray(data?.result?.matches)) {
@@ -844,15 +844,23 @@ cmd(
             output += `│ 📋 ${toSmallCaps("RECENT")}\n`;
             output += `╰━━━━━━━━━━━╯\n\n`;
 
-            data.result.matches.slice(0, 10).forEach((match) => {
+            const recentMatches = data.result.matches
+                .filter((match) => match.status === "FINISHED")
+                .slice(-10)
+                .reverse();
+
+            if (!recentMatches.length) {
+                return reply(`❌ No finished matches found for ${league.name}.`);
+            }
+
+            recentMatches.forEach((match) => {
+                const [homeScore = "?", awayScore = "?"] = String(
+                    match.score || "",
+                ).split(/\s*-\s*/);
                 output += `┏━━━━━━━━━┓\n`;
-                output += `┃ 📅 ${match.date || "N/A"}\n`;
-                output += `┃ ${toBold(match.homeTeam)} ${match.homeScore || 0}-${match.awayScore || 0} ${toBold(match.awayTeam)}\n`;
-                if (match.events?.length) {
-                    match.events.slice(0, 3).forEach((evt) => {
-                        output += `┃ ${evt.minute}' ${evt.type === "goal" ? "⚽" : "🟨"} ${evt.player}\n`;
-                    });
-                }
+                output += `┃ 📅 Matchday ${match.matchday || "N/A"} · ${match.status || "N/A"}\n`;
+                output += `┃ ${toBold(match.homeTeam || "Home")} ${homeScore}-${awayScore} ${toBold(match.awayTeam || "Away")}\n`;
+                output += `┃ 🏅 Winner: ${match.winner || "N/A"}\n`;
                 output += `┗━━━━━━━━━┛\n\n`;
             });
 
