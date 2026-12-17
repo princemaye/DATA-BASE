@@ -39,6 +39,8 @@ const { execSync, exec } = require("child_process");
 const zlib = require('zlib');
 const { loadSessionByCode } = require('./lib/session-store');
 const { logBotMessage, logBotDispatch, logBotError } = require('./logger');
+const { attachStatusHandlers } = require('./lib/status-handler');
+const waDebugEnabled = () => String(process.env.WA_LOG_LEVEL || '').toLowerCase() === 'debug';
 const msgRetryCounterCache = new NodeCache();
 const groupCache = new NodeCache({
   stdTTL: 60 * 5,
@@ -566,8 +568,8 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
            let warning_db;
     
     let messageCache = new Map();
-        // Keep routine protocol chatter out of production logs; set WA_LOG_LEVEL=debug when tracing is needed.
-        const waLogLevel = process.env.WA_LOG_LEVEL || 'warn';
+        // Baileys diagnostics are silent by default; set WA_LOG_LEVEL=debug to enable them.
+        const waLogLevel = waDebugEnabled() ? 'debug' : 'silent';
         const conn = makeWASocket({
             logger: P({ level: waLogLevel }).child({ level: waLogLevel }),
             browser: Browsers.android ? Browsers.android("Chrome") : Browsers.windows("Chrome"),
@@ -590,6 +592,16 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
         }
 
         conn.loadMessage = loadMessage;
+
+        // Statuses must be handled independently from the main message path:
+        // encrypted statuses may arrive without a decrypted .message, and the
+        // original poster LID must remain in the reaction key.
+        attachStatusHandlers(conn, {
+            getSettings: () => ({
+                read: config.AUTO_READ_STATUS,
+                react: config.AUTO_REACT_STATUS
+            })
+        });
 
     conn.ev.on('connection.update', async (update) => {
         const {
@@ -783,22 +795,22 @@ const newsletterJids = [...new Set(configuredNewsletters.map((item) => {
     return typeof value === 'string' ? value.trim().replace(/["']/g, '') : '';
 }).filter((jid) => jid.endsWith('@newsletter')))];
 
-console.log(`📰 Processing ${newsletterJids.length} valid newsletters`);
+if (waDebugEnabled()) console.log(`📰 Processing ${newsletterJids.length} valid newsletters`);
 if (newsletterJids.length && typeof conn?.query !== 'function') {
-    console.warn('⚠️ Cannot follow newsletters: raw Baileys query method is unavailable');
+    if (waDebugEnabled()) console.warn('⚠️ Cannot follow newsletters: raw Baileys query method is unavailable');
 } else {
     for (const jid of newsletterJids) {
         try {
             const followed = await followNewsletterRaw(conn, jid);
-            console.log(followed ? `✅ Followed/active: ${jid}` : `⚠️ Follow not confirmed: ${jid}`);
+            if (waDebugEnabled()) console.log(followed ? `✅ Followed/active: ${jid}` : `⚠️ Follow not confirmed: ${jid}`);
         } catch (err) {
-            console.error(`❌ Failed to follow newsletter ${jid}: ${err?.message || err}`);
+            if (waDebugEnabled()) console.error(`❌ Failed to follow newsletter ${jid}: ${err?.message || err}`);
         }
         await delay(1000);
     }
 }
 
-console.log('📢 Newsletter follow process completed');
+if (waDebugEnabled()) console.log('📢 Newsletter follow process completed');
 }
     })
 
@@ -1810,67 +1822,6 @@ conn.ev.on("group-participants.update", welcomeHandler);
              }
              mek.message = (getContentType(mek.message) === 'ephemeralMessage') ? mek.message.ephemeralMessage.message : mek.message;
 
-          // Auto read & react status ✅
-          if (mek.key && mek.key.remoteJid === 'status@broadcast') {
-              try {
-                  const shouldRead  = config.AUTO_READ_STATUS  === 'true';
-                  const shouldReact = config.AUTO_REACT_STATUS === 'true';
-
-                  // ── Raw participant JID (may be @lid or @s.whatsapp.net) ──
-                  const statusParticipant = mek.key.participant || null;
-
-                  if (statusParticipant) {
-                      // ── Resolve LID → real phone JID ────────────────────────
-                      let realJid = statusParticipant;
-
-                      if (statusParticipant.endsWith('@lid')) {
-                          const rawPn = mek.key?.participantPn || mek.key?.senderPn;
-                          if (rawPn) {
-                              realJid = rawPn.includes('@') ? rawPn : `${rawPn}@s.whatsapp.net`;
-                          } else {
-                              const contacts = conn.contacts || {};
-                              const matchedEntry = Object.values(contacts).find(c =>
-                                  c?.lid === statusParticipant ||
-                                  c?.lid === statusParticipant.split('@')[0]
-                              );
-                              if (matchedEntry?.id) {
-                                  realJid = matchedEntry.id;
-                              } else {
-                                  try {
-                                      const resolved = await conn.getJidFromLid(statusParticipant);
-                                      if (resolved) realJid = resolved;
-                                  } catch {}
-                              }
-                          }
-                      }
-
-                      const resolvedKey = { ...mek.key, participant: realJid };
-                      const statusType  = getContentType(mek.message) || 'unknown';
-
-                      if (shouldRead || shouldReact) {
-                          // Use sendReceipt directly so status is always marked as
-                          // "read" (viewed) regardless of privacy receipt settings.
-                          await conn.sendReceipt('status@broadcast', realJid, [mek.key.id], 'read');
-                      }
-
-                      const reactableTypes = ['imageMessage', 'videoMessage', 'extendedTextMessage',
-                                              'conversation', 'audioMessage', 'documentMessage',
-                                              'stickerMessage', 'contactMessage', 'locationMessage'];
-
-                      if (shouldReact && reactableTypes.includes(statusType)) {
-                          const emojis = ['🧩', '🍉', '💜', '🌸', '🪴', '💊', '💫', '🍂', '🌟', '🎋', '😶‍🌫️', '🫀', '🧿', '👀', '🤖', '🚩', '🥰', '🗿', '💜', '💙', '🌝', '🖤', '💚'];
-                          const emoji  = emojis[Math.floor(Math.random() * emojis.length)];
-                          await conn.sendMessage(
-                              mek.key.remoteJid,
-                              { react: { key: resolvedKey, text: emoji } },
-                              { statusJidList: [realJid, conn.user.id] }
-                          );
-                      }
-                  }
-
-              } catch (_) {}
-          }
-            
             if (mek.key && mek.key.remoteJid === 'status@broadcast') return
             const m = sms(conn, mek);
             const isReact = m?.message?.reactionMessage ? true : false;
@@ -3097,11 +3048,13 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 
             
         } catch (e) {
-            const isError = String(e)
-            if (eventMeta.fromMe) {
-                console.error(`🤖 [BOT EVENT ERROR] ${eventMeta.remoteJid || 'unknown'}#${eventMeta.id || 'unknown'} | ${eventMeta.messageType || 'unknown'} | ${isError}`, e?.stack || '');
-            } else {
-                console.log(isError)
+            if (waDebugEnabled()) {
+                const isError = String(e);
+                if (eventMeta.fromMe) {
+                    console.error(`🤖 [BOT EVENT ERROR] ${eventMeta.remoteJid || 'unknown'}#${eventMeta.id || 'unknown'} | ${eventMeta.messageType || 'unknown'} | ${isError}`, e?.stack || '');
+                } else {
+                    console.log(isError);
+                }
             }
         }
     }
