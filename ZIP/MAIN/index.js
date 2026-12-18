@@ -42,6 +42,24 @@ const { loadSessionByCode } = require('./lib/session-store');
 const { logBotMessage, logBotDispatch, logBotError } = require('./logger');
 const { attachStatusHandlers } = require('./lib/status-handler');
 const waDebugEnabled = () => String(process.env.WA_LOG_LEVEL || '').toLowerCase() === 'debug';
+
+// WhatsApp can identify the same participant with a phone JID, an LID JID,
+// or a device-qualified JID. Keep the namespace when comparing values: an LID
+// number is not the user's phone number, so comparing only the numeric part
+// can grant access to the wrong account.
+function normalizeAccessJid(value) {
+    if (typeof value !== 'string') return '';
+    const jid = value.trim().toLowerCase();
+    if (!jid) return '';
+    if (jid.includes('@')) return jid.replace(/:\d+(?=@)/, '');
+    return `${jid}@s.whatsapp.net`;
+}
+
+function hasSudoAccess(sudoNumbers, senderJids) {
+    if (!Array.isArray(sudoNumbers) || !Array.isArray(senderJids)) return false;
+    const allowed = new Set(sudoNumbers.map(normalizeAccessJid).filter(Boolean));
+    return senderJids.some((jid) => allowed.has(normalizeAccessJid(jid)));
+}
 const msgRetryCounterCache = new NodeCache();
 const groupCache = new NodeCache({
   stdTTL: 60 * 5,
@@ -1901,7 +1919,13 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const isOwner = ownerNumber.includes(senderNumber) || isMe || isDev;
             const botNumber2 = await jidNormalizedUser(conn.user.id);
             const sudoNumbers = config?.SUDO_NUMBERS || [];
-            const isSudo = sudoNumbers.includes(sender);
+            const isSudo = hasSudoAccess(sudoNumbers, [
+                sender,
+                rawParticipant,
+                participantPn,
+                senderNumber && `${senderNumber}@s.whatsapp.net`,
+                senderNumber && `${senderNumber}@lid`
+            ]);
             const sudoGroups = config?.SUDO_GROUPS || [];
             const isSudoGroup = sudoGroups.includes(from);
             const betas = Array.isArray(dbData?.BETABOT_ID) ? dbData.BETABOT_ID : [dbData?.BETABOT_ID];
