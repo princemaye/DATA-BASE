@@ -1,8 +1,9 @@
 const config = require('../config');
+const { PRINCE_API_KEY } = require('../lib/prince-api');
 const axios = require('axios');
 const { cmd } = require('../command');
 
-const API_KEY = 'prince';
+const API_KEY = PRINCE_API_KEY;
 const API_BASE = 'https://api.princetechn.com/api/ephoto360';
 
 const fetchLogo = async (effect, text) => {

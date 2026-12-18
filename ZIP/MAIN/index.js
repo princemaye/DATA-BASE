@@ -24,6 +24,7 @@ const {
 const fs = require('fs');
 const P = require('pino');
 const config = require('./config');
+const { PRINCE_API_KEY } = require('./lib/prince-api');
 
 const qrcode = require('qrcode-terminal');
 const NodeCache = require('node-cache');
@@ -2296,7 +2297,10 @@ if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(bo
         
         // Encode the query for URL
         const encodedQuery = encodeURIComponent(body);
-        const ai = await axios.get(`https://api.princetechn.com/api/ai/ai?apikey=prince&q=${encodedQuery}`);
+        const ai = await axios.get(`https://api.princetechn.com/api/ai/ai?apikey=${encodeURIComponent(PRINCE_API_KEY)}&q=${encodedQuery}`, {
+            timeout: 60000,
+            validateStatus: () => true
+        });
         
       /*  console.log("🤖 AI Response:", {
             status: ai.status,
@@ -2305,6 +2309,11 @@ if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(bo
             dataType: typeof ai.data
         });
         */
+        // PrinceTech returns { success: true, result: "..." }.
+        if (ai.status < 200 || ai.status >= 300 || ai.data?.success === false) {
+            throw new Error(ai.data?.message || ai.data?.error || `AI API returned HTTP ${ai.status}`);
+        }
+
         // Check if response is valid
         if (ai?.data) {
             let responseText;
@@ -2317,8 +2326,8 @@ if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(bo
                // console.log("AI response is object, keys:", Object.keys(ai.data));
                 
                 // Try different possible response formats
-                responseText = ai.data.text || ai.data.response || ai.data.answer || 
-                              ai.data.result || ai.data.message || ai.data.data;
+                responseText = ai.data.result || ai.data.text || ai.data.response ||
+                              ai.data.answer || ai.data.message || ai.data.data;
                 
                 // If still not found, try stringifying
                 if (!responseText) {

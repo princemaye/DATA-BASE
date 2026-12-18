@@ -13,9 +13,12 @@ const { igdl } = require('ruhend-scraper')
 const { File } = require('megajs');
 const axios = require('axios'); 
 const { getKeithApiBase } = require('../lib/keithApiBase');
+const { PRINCE_API_KEY } = require('../lib/prince-api');
 // Downloader integration adapted from the code supplied by KermHackTools (GitHub: Kgtech-cmr).
 const KERM_API_URL = 'https://kerm-api.vercel.app';
 const KERM_API_KEY = process.env.KERM_API_KEY || 'kerm_bIRDZaw4V-bXg-adu_f8v7Cz';
+const PRINCE_DOWNLOADER_API = 'https://api.princetechn.com/downloader';
+const PRINCE_DOWNLOADER_API_KEY = PRINCE_API_KEY;
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
@@ -89,6 +92,36 @@ async function fetchYoutubeMediaBuffer(url) {
     const buffer = Buffer.from(data);
     if (!buffer.length) throw new Error("The media host returned an empty file.");
     return buffer;
+}
+
+async function downloadYoutubeFromPrinceApi(url, kind, quality) {
+    const endpoint = kind === 'audio' ? 'mp3' : 'mp4';
+    const response = await axios.get(`${PRINCE_DOWNLOADER_API}/${endpoint}`, {
+        params: {
+            apikey: PRINCE_DOWNLOADER_API_KEY,
+            url,
+            quality: String(quality)
+        },
+        timeout: 120000,
+        validateStatus: () => true
+    });
+
+    const data = response.data;
+    const result = data?.result;
+    const downloadUrl = result?.download_url;
+    if (response.status < 200 || response.status >= 300 || !data?.success || !downloadUrl) {
+        const apiError = typeof data?.error === 'string'
+            ? data.error
+            : data?.message || `HTTP ${response.status}`;
+        throw new Error(`PrinceTech ${endpoint} downloader failed: ${apiError}`);
+    }
+
+    return {
+        downloadUrl,
+        title: result.title,
+        thumbnail: result.thumbnail,
+        quality: result.quality
+    };
 }
 
 const mime = require('mime-types');
@@ -167,7 +200,7 @@ cmd({
         let result = null;
         for (const ep of endpoints) {
             try {
-                const apiUrl = `https://api.princetechn.com/api/download/${ep}?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(url)}`;
+                const apiUrl = `https://api.princetechn.com/api/download/${ep}?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(url)}`;
                 const res = await axios.get(apiUrl, { timeout: 25000 });
                 if (res.data?.success && res.data?.result) { result = res.data.result; break; }
             } catch (_) { continue; }
@@ -376,7 +409,7 @@ cmd({
         const type = parts[1]?.trim().toLowerCase() || 'audio';
         const title = parts.slice(2).join(" ") || 'Unknown Title';
 
-        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromKermApi(url, "audio");
+        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "audio", 128);
 
         let audioBuffer;
         try {
@@ -384,7 +417,7 @@ cmd({
         } catch (error) {
             // The media host can occasionally reject a signed link; request a fresh one once.
             if (![404, 410].includes(error?.response?.status)) throw error;
-            const refreshed = await downloadYoutubeFromKermApi(url, "audio");
+            const refreshed = await downloadYoutubeFromPrinceApi(url, "audio", 128);
             audioBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
         }
 
@@ -513,7 +546,7 @@ cmd({
         const url = parts[0];
         // Previously saved replies may include a quality token; the API chooses quality itself.
         const type = parts.find((part) => ["video", "doc"].includes(part.toLowerCase()))?.toLowerCase() || "doc";
-        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromKermApi(url, "video");
+        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "video", 720);
 
         let videoBuffer;
         try {
@@ -521,7 +554,7 @@ cmd({
         } catch (error) {
             // Refresh signed YouTube links once if the media host rejects the first request.
             if (![403, 404, 410].includes(error?.response?.status)) throw error;
-            const refreshed = await downloadYoutubeFromKermApi(url, "video", "720");
+            const refreshed = await downloadYoutubeFromPrinceApi(url, "video", 720);
             videoBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
         }
             
@@ -571,7 +604,7 @@ cmd({
         }
 
         const response = await fetchJson(
-            `https://api.princetechn.com/api/download/facebookv2?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(q)}`
+            `https://api.princetechn.com/api/download/facebookv2?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`
         );
 
         const result = response?.result;
@@ -757,7 +790,7 @@ cmd({
 
         if (q.startsWith("http")) {
             await reply("⏳ *Fetching video info...*");
-            const res = await fetchJson(`https://api.princetechn.com/api/download/xnxxdl?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(q)}`);
+            const res = await fetchJson(`https://api.princetechn.com/api/download/xnxxdl?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`);
 
             if (!res?.success || !res?.result) {
                 return await reply("❌ Failed to fetch video. Check the URL and try again.");
@@ -851,7 +884,7 @@ cmd({
         if (!q) return await reply(notFoundMg);
 
         await reply("⏳ *Fetching video info...*");
-        const res = await fetchJson(`https://api.princetechn.com/api/download/xnxxdl?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(q)}`);
+        const res = await fetchJson(`https://api.princetechn.com/api/download/xnxxdl?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`);
 
         if (!res?.success || !res?.result) {
             return await reply("❌ Failed to fetch video.");
@@ -955,7 +988,7 @@ cmd({
 
         if (q.startsWith("http")) {
             await reply("⏳ *Fetching video info...*");
-            const res = await fetchJson(`https://api.princetechn.com/api/download/xvideosdl?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(q)}`);
+            const res = await fetchJson(`https://api.princetechn.com/api/download/xvideosdl?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`);
 
             if (!res?.success || !res?.result) {
                 return await reply("❌ Failed to fetch video. Check the URL and try again.");
@@ -1027,7 +1060,7 @@ cmd({
         if (!q) return await reply(notFoundMg);
 
         await reply("⏳ *Fetching video info...*");
-        const res = await fetchJson(`https://api.princetechn.com/api/download/xvideosdl?apikey=prince_api_56yjJ568dte4&url=${encodeURIComponent(q)}`);
+        const res = await fetchJson(`https://api.princetechn.com/api/download/xvideosdl?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`);
 
         if (!res?.success || !res?.result) {
             return await reply("❌ Failed to fetch video.");
@@ -1434,11 +1467,14 @@ cmd({
             return await reply("❌ Please provide a valid Instagram video URL.");
         }
 
-        const apiUrl = `https://apisKeith.top/download/instadl?url=${encodeURIComponent(q)}`;
+        const apiUrl = `https://api.princetechn.com/downloader/instadl?apikey=${encodeURIComponent(PRINCE_API_KEY)}&url=${encodeURIComponent(q)}`;
         const response = await fetch(apiUrl, { method: "GET" });
         const data = await response.json();
 
-        const videoUrl = data.result;
+        const result = data?.result;
+        const videoUrl = typeof result === "string"
+            ? result
+            : result?.download_url || result?.video_url || result?.video || result?.url;
         if (!videoUrl) {
             return await reply("❌ No video found for this Instagram link.");
         }

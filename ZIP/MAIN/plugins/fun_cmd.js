@@ -1,5 +1,6 @@
 // ============================= R E Q U E S T =============================
 const config = require('../config');
+const { PRINCE_API_KEY } = require('../lib/prince-api');
 const { cmd } = require('../command');
 const axios = require('axios');
 const sharp = require('sharp');
@@ -19,7 +20,7 @@ var { errorMg } = lang;
 
 // ============================= API CONFIG =============================
 const apiurl = 'https://api.princetechn.com/api';
-const apikey = 'prince';
+const apikey = PRINCE_API_KEY;
 
 // ============================= C M D =============================
 

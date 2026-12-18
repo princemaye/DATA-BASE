@@ -2,6 +2,7 @@
 const axios = require("axios");
 const { cmd, commands } = require('../command');
 const config = require("../config");
+const { PRINCE_API_KEY } = require("../lib/prince-api");
 const qrcode = require("qrcode");
 const WEATHER_API_KEY = "2244e068bad8437c93efe32310cad85a";
 const { python } = require('compile-run');
@@ -350,7 +351,7 @@ cmd({
 }) => {
     try {
         if (!q) {
-            return reply(`${apiEndpointError}\n\nUsage:\n➠ ${config.PREFIX}testapi <url>\n\nExamples:\n➠ ${config.PREFIX}testapi https://api.princetechn.com/api/ai/ai?apikey=prince&q=Whats+Your+Model\n\nSupported Methods: GET, POST, PUT, DELETE`);
+            return reply(`${apiEndpointError}\n\nUsage:\n➠ ${config.PREFIX}testapi <url>\n\nExamples:\n➠ ${config.PREFIX}testapi https://api.princetechn.com/api/ai/ai?apikey=${encodeURIComponent(PRINCE_API_KEY)}&q=Whats+Your+Model\n\nSupported Methods: GET, POST, PUT, DELETE`);
         }
 
         const urlParts = q.split(' ');
@@ -469,7 +470,7 @@ cmd({
 }) => {
     try {
         if (!q) {
-            return reply(`${jsonApiError}\n\n*Usage:* ${config.PREFIX}json <url>\n\n*Examples:*\n• ${config.PREFIX}json https://api.princetechn.com/api/ai/ai?apikey=prince&q=Whats+Your+Model\n• ${config.PREFIX}json https://jsonplaceholder.typicode.com/posts/1`);
+            return reply(`${jsonApiError}\n\n*Usage:* ${config.PREFIX}json <url>\n\n*Examples:*\n• ${config.PREFIX}json https://api.princetechn.com/api/ai/ai?apikey=${encodeURIComponent(PRINCE_API_KEY)}&q=Whats+Your+Model\n• ${config.PREFIX}json https://jsonplaceholder.typicode.com/posts/1`);
         }
 
         if (!isValidUrl(q)) {
@@ -529,7 +530,7 @@ cmd({
         
         await m.react("⏳");
         
-        const response = await axios.get(`https://api.princetechn.com/api/search/lyricsv2?apikey=prince&query=${encodeURIComponent(q)}`);
+        const response = await axios.get(`https://api.princetechn.com/api/search/lyricsv2?apikey=${encodeURIComponent(PRINCE_API_KEY)}&query=${encodeURIComponent(q)}`);
         const data = response.data;
         
         if (!data || !data.status || !data.result) {

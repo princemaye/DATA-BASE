@@ -11,6 +11,7 @@ const fs = require('fs');
 const { spawn, execSync } = require('child_process');
 const os = require('os');
 const path = require('path');
+const { PRINCE_API_KEY } = require('../lib/prince-api');
 
 // Find ffmpeg — bundled binary first, then system PATH fallback
 function findFfmpeg() {
@@ -1913,7 +1914,7 @@ async (conn, mek, m, { from, args, q, quoted, reply }) => {
 
     try {
         const res = await axios.get(`https://api.princetechn.com/api/tools/topdf`, {
-            params: { apikey: "prince", query: content },
+                params: { apikey: PRINCE_API_KEY, query: content },
             responseType: "arraybuffer"
         });
 

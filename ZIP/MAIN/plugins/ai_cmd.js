@@ -2,11 +2,11 @@
 const axios = require("axios");
 const { cmd } = require("../command");
 const config = require("../config");
+const { PRINCE_API_KEY } = require("../lib/prince-api");
 const { fetchJson, uploadToCatbox } = require("../lib/functions");
 const { blackbox } = require("../lib/scraper");
 const { downloadMediaMessage } = require("prince-baileys");
 
-const PRINCE_API_KEY = "prince_api_56yjJ568dte4";
 const PRINCE_API_BASE = "https://api.princetechn.com/api/ai";
 
 // ============================= L A N G U A G E =============================
@@ -848,4 +848,3 @@ cmd({
         reply('❌ *Failed to generate speech. Please try again.*');
     }
 });
-
