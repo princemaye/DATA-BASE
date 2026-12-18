@@ -1694,7 +1694,18 @@ async function welcomeHandler(update) {
         // -----------------------------------------------------
         for (const user of participants) {
             try {
-                const jid = conn.decodeJid(user);
+                // Baileys may emit either a JID string or a participant
+                // object containing id/jid/pn/lid fields.
+                const participantJid = typeof user === "string"
+                    ? user
+                    : user?.pn || user?.jid || user?.id || user?.lid;
+                const decodedJid = participantJid ? conn.decodeJid(participantJid) : null;
+                const jid = typeof decodedJid === "string" ? decodedJid : null;
+
+                if (!jid || !jid.includes("@")) {
+                    console.warn("⚠ Skipping participant with invalid JID:", user);
+                    continue;
+                }
 
                 if (jid === botId) {
                     console.log("⏭ Skipping bot itself");
