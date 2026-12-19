@@ -37,7 +37,7 @@ const { image2url } = require('@dark-yasiya/imgbb.js');
 const fileType = require("file-type");
 const { getContentType, downloadContentFromMessage } = require('prince-baileys');
 const { Sticker, createSticker, StickerTypes } = require("wa-sticker-formatter");
-const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson} = require('../lib/functions');
+const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, uploadToPone, uploadToCatbox} = require('../lib/functions');
 
 const { TempMail } = require("tempmail.lol");
 const tempmail = new TempMail();
@@ -825,50 +825,162 @@ ${config.FOOTER}`;
 cmd({
     pattern: "url",
     react: "🔗",
-    alias: ["tourl", "imgurl", "telegraph", "imgtourl", "image2url","imgbb"],
-    desc: "Convert a given image to a direct URL.",
+    alias: ["pone", "upload", "tourl", "imgurl", "telegraph", "imgtourl", "image2url", "imgbb"],
+    desc: "Upload quoted media to Pone.rs and return a public URL.",
     category: "convert",
-    use: "img2url <reply image>",
+    use: "url <reply media>",
     filename: __filename
 },
 async (conn, mek, m, { from, quoted, reply }) => {
+    let usedFallback = false;
+    let tempPath;
     try {
-        const isQuotedImage = quoted && quoted.type === "imageMessage";
-        const isQuotedViewOnce = quoted && quoted.type === "viewOnceMessage";
-
-        if (!isQuotedImage && !isQuotedViewOnce) {
-            return reply(failMsg, "⚠️");
+        if (!quoted) {
+            return reply("📌 Reply to an image, video, audio, sticker, or document.", "⚠️");
         }
 
-        await Promise.all([
-            m.react("⏳"),
-            (async () => {
-
-                const nameJpg = await imgId();
-                const buffer = await quoted.download(nameJpg);
-                const type = await fileType.fromBuffer(buffer);
-                const filePath = `./temp/${nameJpg}.${type.ext}`;
-
-                await fs.promises.writeFile(filePath, buffer);
-                const result = await image2url(filePath);
-
-                const imageUrl = result.result.url;
-                await m.react("✅");
-                
-                await conn.sendMessage(from, {
-                    text: `🔗 *Image Uploaded*\n\n✅ *Upload Successful!*\n\n🌍 *URL:*\n${imageUrl}\n\n> ${config.FOOTER || 'Prince MDX'}`
-                }, { quoted: mek });
-
-                fs.unlinkSync(filePath);
-            })()
+        const supportedTypes = new Set([
+            "imageMessage",
+            "videoMessage",
+            "audioMessage",
+            "stickerMessage",
+            "documentMessage",
+            "viewOnceMessage",
+            "viewOnceMessageV2",
+            "viewOnceMessageV2Extension"
         ]);
-            
-} catch (e) {
+        if (!supportedTypes.has(quoted.type)) {
+            return reply("❌ Unsupported media type. Reply to an image, video, audio, sticker, or document.", "⚠️");
+        }
+
+        await m.react("⏳");
+        const tempBase = `./temp/url-${Date.now()}`;
+        tempPath = tempBase;
+        const buffer = await quoted.download(tempBase);
+        if (!buffer?.length) throw new Error("Could not download the quoted media");
+
+        const detected = await fileType.fromBuffer(buffer).catch(() => null);
+        const ext = detected?.ext || "bin";
+        const mimetype = detected?.mime || "application/octet-stream";
+        const filename = `prince-${Date.now()}.${ext}`;
+        const isImage = mimetype.startsWith("image/") && quoted.type !== "stickerMessage";
+        const fallbackPath = `${tempBase}.${ext}`;
+        await fs.promises.writeFile(fallbackPath, buffer);
+        tempPath = fallbackPath;
+
+        let mediaUrl;
+        try {
+            mediaUrl = await uploadToPone(buffer, filename, mimetype);
+        } catch (poneError) {
+            usedFallback = true;
+            console.warn("Pone.rs upload failed; using existing uploader fallback:", poneError.message);
+            if (isImage) {
+                const result = await image2url(fallbackPath);
+                mediaUrl = result?.result?.url;
+            } else {
+                mediaUrl = await uploadToCatbox(buffer, filename);
+            }
+        }
+
+        if (!mediaUrl) throw new Error("No upload URL was returned");
+        await m.react("✅");
+        return reply(mediaUrl);
+    } catch (e) {
         console.log(e);
-        await conn.sendMessage(from, { react: { text: '❌', key: mek.key } });
-        await reply(errorMg);
-}
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Upload failed${usedFallback ? " (including fallback)" : ""}: ${e.message}`);
+    } finally {
+        if (tempPath) {
+            for (const candidate of [tempPath, `${tempPath}.jpg`, `${tempPath}.jpeg`, `${tempPath}.png`, `${tempPath}.webp`, `${tempPath}.mp4`, `${tempPath}.mp3`, `${tempPath}.ogg`, `${tempPath}.bin`]) {
+                try { await fs.promises.unlink(candidate); } catch (_) {}
+            }
+        }
+    }
 })
+
+cmd({
+    pattern: "hd",
+    react: "🖼️",
+    alias: ["upscale", "enhance", "imgup", "hdimage", "superres"],
+    desc: "Enhance and upscale an image using PrinceTech AI.",
+    category: "convert",
+    use: "hd [image_url] [scale] (or reply to an image)",
+    filename: __filename
+}, async (conn, mek, m, { from, q, quoted, reply }) => {
+    let tempPath;
+    try {
+        const args = String(q || "").trim().split(/\s+/).filter(Boolean);
+        let imageUrl = args[0];
+        const scale = args[1] || "2";
+
+        // When no URL is supplied, accept an image quoted with .hd/.upscale.
+        if (!imageUrl && quoted) {
+            const quotedType = quoted.type || quoted.mtype || "";
+            const quotedMime = quoted.mimetype || quoted.msg?.mimetype || "";
+            const isImage = quotedType.includes("image") || quotedMime.startsWith("image/");
+
+            if (!isImage) {
+                return reply("📌 Reply to an image with .hd or .upscale.", "⚠️");
+            }
+
+            const buffer = await quoted.download();
+            if (!buffer?.length) throw new Error("Could not download the quoted image");
+
+            const detected = await fileType.fromBuffer(buffer).catch(() => null);
+            const ext = detected?.ext || "jpg";
+            tempPath = `./temp/hd-${Date.now()}.${ext}`;
+            await fs.promises.mkdir("./temp", { recursive: true });
+            await fs.promises.writeFile(tempPath, buffer);
+
+            const uploadResult = await image2url(tempPath);
+            imageUrl = uploadResult?.result?.url;
+        }
+
+        if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+            return reply(
+                "📌 Reply to an image or provide a direct image URL.\n\n" +
+                "Example:\n.upscale https://picsum.photos/200\n" +
+                ".hd https://picsum.photos/200 2",
+                "⚠️"
+            );
+        }
+
+        if (!/^[1-4]$/.test(scale)) {
+            return reply("❌ Scale must be a number from 1 to 4.", "⚠️");
+        }
+
+        await m.react("⏳");
+
+        const response = await axios.get("https://api.princetechn.com/api/tools/upscale", {
+            params: {
+                apikey: PRINCE_API_KEY,
+                scale,
+                url: imageUrl
+            },
+            timeout: 120000
+        });
+
+        const data = response.data;
+        const outputUrl = data?.result?.image_url;
+        if (!data?.success || !outputUrl || !/^https?:\/\//i.test(outputUrl)) {
+            throw new Error(data?.message || "The upscale API returned no image URL");
+        }
+
+        await m.react("✅");
+        return conn.sendMessage(from, {
+            image: { url: outputUrl },
+            caption: `✅ HD image enhanced successfully\n🔍 Scale: ${data.result.scale || scale}x\n📐 Output: ${data.result.output?.width || "?"}×${data.result.output?.height || "?"}`
+        }, { quoted: mek });
+    } catch (error) {
+        console.error("hd command error:", error.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed to enhance image: ${error.response?.data?.message || error.message}`);
+    } finally {
+        if (tempPath) {
+            try { await fs.promises.unlink(tempPath); } catch (_) {}
+        }
+    }
+});
 
 cmd({
     pattern: "text2sticker",

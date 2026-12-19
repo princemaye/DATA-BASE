@@ -476,8 +476,41 @@ module.exports = {
     getMyGroupDetails,
     formatMessage,
     platformAwareRestart,
+    uploadToPone,
     uploadToCatbox,
     getContextInfo
+}
+
+async function uploadToPone(buffer, filename = 'file.bin', mimetype = 'application/octet-stream') {
+    const FormData = require('form-data');
+    const axios = require('axios');
+
+    if (!Buffer.isBuffer(buffer) || !buffer.length) {
+        throw new Error('Empty media buffer');
+    }
+
+    const form = new FormData();
+    form.append('files[]', buffer, { filename, contentType: mimetype });
+
+    const { data } = await axios.post('https://pone.rs/upload.php', form, {
+        headers: {
+            ...form.getHeaders(),
+            'user-agent': 'Mozilla/5.0',
+            accept: '*/*',
+            origin: 'https://pone.rs',
+            referer: 'https://pone.rs/'
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        timeout: 30000
+    });
+
+    const url = data?.files?.[0]?.url;
+    if (data?.success && typeof url === 'string' && /^https?:\/\//i.test(url)) {
+        return url.replaceAll('\\/', '/');
+    }
+
+    throw new Error(`Pone.rs upload failed: ${JSON.stringify(data).slice(0, 500)}`);
 }
 
 async function uploadToCatbox(buffer, filename = 'file.bin') {

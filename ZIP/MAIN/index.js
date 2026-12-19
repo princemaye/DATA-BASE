@@ -531,6 +531,7 @@ const app = express();
 const port = process.env.PORT || config.PORT || 5000;
 let qrCodeData = '';
 let isConnected = false;
+let startupMessageSent = false;
 //====================================
 async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
        async function connectToWA() {
@@ -587,6 +588,9 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
            let warning_db;
     
     let messageCache = new Map();
+    // One canonical self-DM destination shared by the startup and
+    // anti-delete messages.
+    let botDmRecipient = null;
         // Baileys diagnostics are silent by default; set WA_LOG_LEVEL=debug to enable them.
         const waLogLevel = waDebugEnabled() ? 'debug' : 'silent';
         const conn = makeWASocket({
@@ -646,9 +650,16 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
 
         switch (reason) {
             case DisconnectReason?.badSession:
-                console.log("💾 Bad Session! Resetting...");
-                fs.rmSync(sessionFolder, { recursive: true, force: true });
-                await connectToWA();
+                // A 500 "Stream Errored (ack)" is commonly transient. Do
+                // not delete valid auth state and force a QR login for it.
+                if (/stream errored.*ack/i.test(disconnectError?.message || '')) {
+                    console.log("📶 WhatsApp stream error; preserving session and reconnecting...");
+                    await connectToWA();
+                } else {
+                    console.log("💾 Bad Session! Resetting...");
+                    fs.rmSync(sessionFolder, { recursive: true, force: true });
+                    await connectToWA();
+                }
                 break;
 
              case DisconnectReason?.connectionClosed:
@@ -710,7 +721,7 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
         
     } else if (connection === 'open') {
 
-            let isConnected = true;
+            isConnected = true;
         
             if (!fs.existsSync(readySession) && fs.existsSync(sessionFile)) {
                  const credsData = fs.readFileSync(sessionFile, "utf-8");
@@ -750,7 +761,8 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
         //conn.newsletterFollow(princeChannelId);
       
      
-setTimeout(async () => {
+ if (!startupMessageSent) setTimeout(async () => {
+    if (!isConnected || startupMessageSent) return;
     const dateAndTime = await getDateAndTime(config.TIME_ZONE || "Africa/douala");
     const date = dateAndTime.date || '';
     const time = dateAndTime.time || '';
@@ -770,8 +782,9 @@ const getTotalCommands = () => {
 // get total commands
 const totalCmds = getTotalCommands();
 
- const startupRecipient = (jidNormalizedUser(conn.user) || conn?.user?.id || conn?.user?.lid)
+ botDmRecipient = (jidNormalizedUser(conn.user) || conn?.user?.id || conn?.user?.lid)
     ?.replace(/:\d+(?=@)/, '');
+ const startupRecipient = botDmRecipient;
 
  console.log(`📨 Sending connection message to: ${startupRecipient}`);
 
@@ -797,7 +810,8 @@ ${config.FOOTER || footer}
     }
  );
 
-console.log('✅ Connection message sent after delay');
+ startupMessageSent = true;
+ console.log('✅ Connection message sent after delay');
  } catch (error) {
     console.error(`❌ Connection message failed for ${startupRecipient}:`, error.message);
  }
@@ -1403,14 +1417,22 @@ async function processDeletedMessage(original, revokedMsg) {
         
         // ========== EXACT SAME AS CONNECT MESSAGE PATTERN ==========
         // Use EXACTLY the same pattern as your connect message
-        const delfrom = conn?.user?.id || conn?.user?.lid;
+        // conn.user.id may be device-qualified (number:12@s.whatsapp.net),
+        // which is not a reliable DM destination. Use the same normalized
+        // self-JID pattern as the startup message sender.
+        const delfrom = botDmRecipient || (jidNormalizedUser(conn?.user) || conn?.user?.id || conn?.user?.lid)
+            ?.replace(/:\d+(?=@)/, '');
         
         //console.log(`📤 Forwarding to: ${delfrom}`);
         
         if (!delfrom) {
-            console.error("❌ No destination found for anti-delete message");
+            console.error("❌ No destination found for anti-delete message", {
+                userId: conn?.user?.id,
+                userLid: conn?.user?.lid
+            });
             return;
         }
+
         
         // Check if it's from a group
         const isGroup = chatId.endsWith('@g.us');
@@ -1642,13 +1664,38 @@ async function processDeletedMessage(original, revokedMsg) {
 // -----------------------------
 // Listen to delete events
 // -----------------------------
+const handledRevocations = new Set();
+async function processRevocationOnce(revokedMsg) {
+    const id = revokedMsg?.key?.id;
+    if (!id || handledRevocations.has(id)) return;
+    handledRevocations.add(id);
+    // Keep the guard bounded during long-running deployments.
+    if (handledRevocations.size > 2000) {
+        const first = handledRevocations.values().next().value;
+        handledRevocations.delete(first);
+    }
+    await handleMessageRevocation(revokedMsg);
+}
+
 conn.ev.on("messages.update", async (updates) => {
-  //  console.log(`\n📝 Received ${updates.length} update(s)`);
-    
-    for (const update of updates) {
-        if (update.update && update.update.message === null && update.update.key) {
-         //   console.log("🚨 Processing delete update...");
-            await handleMessageRevocation(update.update);
+    for (const update of updates || []) {
+        const revoked = update?.update || update;
+        const isRevoke = revoked?.key && (
+            revoked.message === null ||
+            revoked.protocolMessage?.type === 0 ||
+            revoked.message?.protocolMessage?.type === 0
+        );
+        if (isRevoke) {
+            await processRevocationOnce(revoked);
+        }
+    }
+});
+
+// Also handle protocol-message delivery through messages.upsert.
+conn.ev.on("messages.upsert", async ({ messages = [] } = {}) => {
+    for (const message of messages) {
+        if (message?.key && message.message?.protocolMessage?.type === 0) {
+            await processRevocationOnce(message);
         }
     }
 });
@@ -1741,6 +1788,11 @@ async function welcomeHandler(update) {
                 // WELCOME MESSAGE - Only if welcome is enabled for this group
                 // -----------------------------------------------------
                 if (isAdd && isGroupWelcomeAllowed) {
+                    // The participant-update event can arrive before WhatsApp
+                    // finishes adding the user on all devices. Waiting here
+                    // prevents the new member from missing the welcome.
+                    await new Promise(res => setTimeout(res, 3000));
+
                     const defaultWelcome =
 `╭━━━ WELCOME ━━━╮
 ┃👤 @${username}
@@ -1755,8 +1807,8 @@ async function welcomeHandler(update) {
 
                     await conn.sendMessage(groupId, {
                         text: welcomeText,
+                        mentions: [jid],
                         contextInfo: {
-                            mentionedJid: [jid],
                             externalAdReply: {
                                 title: "PRINCE-MDX",
                                 body: "BY PRINCE",
@@ -1788,8 +1840,8 @@ async function welcomeHandler(update) {
 
                     await conn.sendMessage(groupId, {
                         text: goodbyeText,
+                        mentions: [jid],
                         contextInfo: {
-                            mentionedJid: [jid],
                             externalAdReply: {
                                 title: "PRINCE-MDX",
                                 body: "BY PRINCE",
@@ -1805,8 +1857,9 @@ async function welcomeHandler(update) {
                     console.log("✅ Goodbye sent to:", jid);
                 }
 
-                // small delay to prevent spam
-                await new Promise(res => setTimeout(res, 400));
+                // Give WhatsApp time to accept each announcement when several
+                // participants are added/removed in one event.
+                await new Promise(res => setTimeout(res, 1000));
 
             } catch (err) {
                 console.error("⚠ User Loop Error:", err);

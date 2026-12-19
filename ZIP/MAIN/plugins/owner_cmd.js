@@ -1182,6 +1182,12 @@ cmd(
                 user = from;
             }
 
+            // Store one stable form for phone/LID JIDs. Device-qualified JIDs
+            // otherwise fail the exact sudo comparison on later messages.
+            if (typeof user === "string") {
+                user = user.trim().toLowerCase().replace(/:\d+(?=@)/, "");
+            }
+
             if (
                 !user ||
                 (!user.endsWith("@g.us") &&
