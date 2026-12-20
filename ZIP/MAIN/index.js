@@ -41,6 +41,7 @@ const zlib = require('zlib');
 const { loadSessionByCode } = require('./lib/session-store');
 const { logBotMessage, logBotDispatch, logBotError } = require('./logger');
 const { attachStatusHandlers } = require('./lib/status-handler');
+const { runAssistant, findCommandMatches, requiresConfirmation, isAssistantEnabledForChat, decideAssistantReply, getConversationState, setConversationState } = require('./lib/groq-assistant');
 const waDebugEnabled = () => String(process.env.WA_LOG_LEVEL || '').toLowerCase() === 'debug';
 
 // WhatsApp can identify the same participant with a phone JID, an LID JID,
@@ -65,6 +66,9 @@ const groupCache = new NodeCache({
   stdTTL: 60 * 5,
   checkperiod: 60
 });
+// Pending assistant confirmations for destructive commands, keyed by
+// `${chatId}:${sender}` and bound to one command + arguments for 2 minutes.
+const assistantConfirmations = new Map();
 
 const l = console.log;
 const { cmd, commands } = require('./command');
@@ -1214,11 +1218,11 @@ if (chatId === 'status@broadcast') {
             const isOwners = isOwner(deletedBy);
             const isGroup = chatId.endsWith('@g.us');
             const isPrivate = !isGroup;
-            
+
             // Main condition check (REMOVED ADMIN CHECK)
             if (!isReact && !isOwners) {
                 // Check work mode restrictions
-                if ((config?.ANTI_DELETE_WORK === 'only_inbox' && isGroup) || 
+                if ((config?.ANTI_DELETE_WORK === 'only_inbox' && isGroup) ||
                     (config?.ANTI_DELETE_WORK === 'only_group' && isPrivate)) {
                     console.log(`⏭️ Skipping - anti-delete work mode restriction`);
                     return;
@@ -1330,37 +1334,53 @@ function convertToDownloadFormat(original) {
 // -----------------------------
 async function getPhoneFromLid(lid, chatId, conn, messageKey = null) {
     try {
+        const isGroup = chatId?.endsWith('@g.us');
+        const asPhoneNumber = (value) => {
+            if (typeof value !== 'string') return '';
+            const candidate = value.trim();
+            if (!candidate) return '';
+            if (candidate.includes('@s.whatsapp.net')) return candidate.split('@')[0];
+            if (/^\d{6,20}$/.test(candidate)) return candidate;
+            return '';
+        };
+
         // If it's already a phone number format, return it
-        if (lid.includes('@s.whatsapp.net')) {
+        if (typeof lid === 'string' && lid.includes('@s.whatsapp.net')) {
             return lid.split('@')[0];
         }
-        
-        // If we have senderPn in the message key (for DMs), use that
-        if (messageKey?.senderPn && messageKey.senderPn.includes('@s.whatsapp.net')) {
-            return messageKey.senderPn.split('@')[0];
+
+        // Newer multi-device events expose the phone JID separately from the
+        // LID. Prefer these fields before attempting metadata lookup.
+        for (const candidate of [messageKey?.senderPn, messageKey?.participantPn]) {
+            const phone = asPhoneNumber(candidate);
+            if (phone) return phone;
         }
         
         // If it's a LID, we need to map it
-        if (lid.includes('@lid')) {
+        if (typeof lid === 'string' && lid.includes('@lid')) {
             // Check if this is a group or DM
-            if (chatId.endsWith('@g.us')) {
+            if (isGroup) {
                 // GROUP: Get group metadata to map LID to phone
                 const metadata = await conn.groupMetadata(chatId).catch(() => null);
-                if (!metadata) return lid.split('@')[0];
+                if (!metadata) return null;
                 
                 // Find participant with matching LID
-                const participant = metadata.participants.find(p => 
-                    p.id === lid ||
+                const participant = metadata.participants.find(p =>
                     p.lid === lid ||
-                    p.jid?.replace('@s.whatsapp.net', '@lid') === lid
+                    p.id === lid ||
+                    p.id?.replace('@s.whatsapp.net', '@lid') === lid
                 );
                 
-                if (participant && (participant.pn || participant.jid)) {
-                    return (participant.pn || participant.jid).split('@')[0];
+                if (participant) {
+                    const phone = asPhoneNumber(participant.pn)
+                        || asPhoneNumber(participant.jid)
+                        || asPhoneNumber(participant.phoneNumber);
+                    if (phone) return phone;
                 }
                 
-                // If no match, return LID number
-                return lid.split('@')[0];
+                // Never turn a LID number into a fake phone JID. It would
+                // make WhatsApp tag the LID instead of the real account.
+                return null;
             } 
             else {
                 // DM (INBOX): Try to get phone from senderPn or chatId
@@ -1369,22 +1389,24 @@ async function getPhoneFromLid(lid, chatId, conn, messageKey = null) {
                     return chatId.split('@')[0];
                 }
                 
-                // If chatId is also a LID, use senderPn from messageKey
-                if (messageKey?.senderPn) {
-                    return messageKey.senderPn.split('@')[0];
+                // For LID-based DMs, remoteJidAlt is the phone JID when the
+                // event includes it. It is not used for groups because there
+                // it identifies the group chat, not the sender.
+                const alternatePhone = asPhoneNumber(messageKey?.remoteJidAlt);
+                if (alternatePhone) {
+                    return alternatePhone;
                 }
                 
-                // Last resort: return LID number
-                return lid.split('@')[0];
+                return null;
             }
         }
         
         // Return original without suffix
-        return lid.split('@')[0];
-        
+        return typeof lid === 'string' ? lid.split('@')[0] : null;
+
     } catch (error) {
         console.error("Error mapping LID to phone:", error);
-        return lid.split('@')[0];
+        return null;
     }
 }
 
@@ -1404,15 +1426,17 @@ async function processDeletedMessage(original, revokedMsg) {
         // Get phone numbers with message key for better DM handling
         const senderName = await getPhoneFromLid(rawSender, chatId, conn, original.key);
         const deleterName = await getPhoneFromLid(rawDeleter, chatId, conn, revokedMsg.key);
+        const senderLabel = senderName || 'Unknown sender';
+        const deleterLabel = deleterName || 'Unknown user';
         
         // Create JIDs for mentions
-        const senderJid = senderName.includes('@s.whatsapp.net') ? senderName : `${senderName}@s.whatsapp.net`;
-        const deleterJid = deleterName.includes('@s.whatsapp.net') ? deleterName : `${deleterName}@s.whatsapp.net`;
+        const senderJid = senderName?.includes('@s.whatsapp.net') ? senderName : `${senderName}@s.whatsapp.net`;
+        const deleterJid = deleterName?.includes('@s.whatsapp.net') ? deleterName : `${deleterName}@s.whatsapp.net`;
         
         // Prepare mentions array
         const mentions = [];
-        if (senderName.match(/^\d+$/)) mentions.push(senderJid);
-        if (deleterName.match(/^\d+$/)) mentions.push(deleterJid);
+        if (/^\d+$/.test(senderName || '')) mentions.push(senderJid);
+        if (/^\d+$/.test(deleterName || '')) mentions.push(deleterJid);
         
         
         // ========== EXACT SAME AS CONNECT MESSAGE PATTERN ==========
@@ -1465,8 +1489,8 @@ async function processDeletedMessage(original, revokedMsg) {
                 messageText += `👥 *Group:* ${groupName}\n`;
             }
             
-            messageText += `📝 *Sent by:* @${senderName}\n`;
-            messageText += `🗑 *Deleted by:* @${deleterName}\n\n`;
+            messageText += `📝 *Sent by:* ${senderName ? `@${senderLabel}` : senderLabel}\n`;
+            messageText += `🗑 *Deleted by:* ${deleterName ? `@${deleterLabel}` : deleterLabel}\n\n`;
             messageText += `> 🔓 *Message:*\n${xx}${text}${xx}`;
             
             await conn.sendMessage(delfrom, { text: messageText, contextInfo: { mentionedJid: mentions } });
@@ -1482,8 +1506,8 @@ async function processDeletedMessage(original, revokedMsg) {
                 messageText += `👥 *Group:* ${groupName}\n`;
             }
             
-            messageText += `📝 *Sent by:* @${senderName}\n`;
-            messageText += `🗑 *Deleted by:* @${deleterName}\n\n`;
+            messageText += `📝 *Sent by:* ${senderName ? `@${senderLabel}` : senderLabel}\n`;
+            messageText += `🗑 *Deleted by:* ${deleterName ? `@${deleterLabel}` : deleterLabel}\n\n`;
             messageText += `> 🔓 *Message:*\n${xx}${text}${xx}`;
             
             await conn.sendMessage(delfrom, { text: messageText, contextInfo: { mentionedJid: mentions } });
@@ -1502,8 +1526,8 @@ async function processDeletedMessage(original, revokedMsg) {
         }
         
        // baseCaption += `💬 *Chat:* ${chatId}\n`;
-        baseCaption += `📝 *Sent by:* @${senderName}\n`;
-        baseCaption += `🗑 *Deleted by:* @${deleterName}`;
+        baseCaption += `📝 *Sent by:* ${senderName ? `@${senderLabel}` : senderLabel}\n`;
+        baseCaption += `🗑 *Deleted by:* ${deleterName ? `@${deleterLabel}` : deleterLabel}`;
         
         // Image message
         if (msgType === 'imageMessage') {
@@ -1713,15 +1737,17 @@ async function welcomeHandler(update) {
         const groupId = update.id;
         const participants = update.participants || [];
 
-        // -----------------------------------------------------
-        // CONFIG CHECK - SEPARATE SETTINGS FOR WELCOME AND GOODBYE
-        // -----------------------------------------------------
-        const isWelcomeEnabled = String(config?.AUTO_SEND_WELLCOME_MESSAGE) === "true";
-        const isGroupWelcomeAllowed = config?.WELCOME_MESSAGE?.includes(groupId);
-        const isGroupGoodbyeAllowed = config?.GOODBYE_MESSAGE?.includes(groupId);
+        const welcomeGroups = Array.isArray(config?.WELCOME_MESSAGE)
+            ? config.WELCOME_MESSAGE
+            : [];
+        const goodbyeGroups = Array.isArray(config?.GOODBYE_MESSAGE)
+            ? config.GOODBYE_MESSAGE
+            : [];
+        const isGroupWelcomeAllowed = welcomeGroups.includes(groupId);
+        const isGroupGoodbyeAllowed = goodbyeGroups.includes(groupId);
 
-        // If both welcome and goodbye are disabled for this group, return
-        if (!isWelcomeEnabled || (!isGroupWelcomeAllowed && !isGroupGoodbyeAllowed)) {
+        // If neither feature is enabled for this group, return.
+        if (!isGroupWelcomeAllowed && !isGroupGoodbyeAllowed) {
             // console.log(`⏭ Welcome/Goodbye system disabled for group: ${groupId}`);
             return;
         }
@@ -2310,6 +2336,282 @@ conn.ev.on("group-participants.update", welcomeHandler);
             if ( config?.WORK_TYPE == "inbox" ) {
             if  (  isCmd && isGroup && !isOwners && !isSudoGroup ) return
             }      
+
+            // ================= ALWAYS-ON GROQ ASSISTANT =================
+            // Natural-language requests start with the configured bot name.
+            // Prefixed commands continue through the normal command dispatcher.
+            const assistantEnabled = String(process.env.GROQ_ASSISTANT_ENABLED || 'true').toLowerCase() !== 'false';
+            const configuredBotName = String(config?.BOT_NAME || '').trim();
+            const assistantBotName = !configuredBotName || configuredBotName.toLowerCase() === 'default'
+                ? 'PRINCE-MDX'
+                : configuredBotName;
+            const configuredAssistantAliases = String(process.env.GROQ_ASSISTANT_ALIASES || '')
+                .split(',')
+                .map((alias) => alias.trim())
+                .filter(Boolean);
+            const assistantAliases = [...new Set([assistantBotName, 'Mayel', 'PM', 'M', ...configuredAssistantAliases])];
+            const escapedAssistantAliases = assistantAliases
+                .sort((a, b) => b.length - a.length)
+                .map((alias) => alias.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'))
+                .join('|');
+            const assistantTrigger = new RegExp(`^(?:${escapedAssistantAliases})(?:$|[\\s,:!?])`, 'i');
+            const assistantMentionedBot = m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2);
+            const assistantState = getConversationState(from);
+            const stateIsFresh = assistantState?.lastAt && Date.now() - assistantState.lastAt < 10 * 60 * 1000;
+            const isReplyToAssistant = Boolean(quotedid && assistantState?.lastMessageId === quotedid);
+            const isAssistantContinuation = isPrivate && stateIsFresh && !isMe;
+            // In groups the assistant only works where an admin enabled it
+            // (.assistant on or the .group settings menu). Private chat is
+            // always enabled.
+            const assistantEnabledInGroup = isAssistantEnabledForChat({
+                isGroup,
+                chatId: from,
+                enabledGroups: config.ASSISTANT_GROUPS,
+                isDev,
+                senderNumber,
+                onlyMeGroups: config.ASSISTANT_ONLY_ME
+            });
+            const pendingAssistantConfirmation = assistantConfirmations.get(`${from}:${sender}`);
+            const isConfirmationReply = Boolean(pendingAssistantConfirmation)
+                && pendingAssistantConfirmation.expiresAt >= Date.now()
+                && /^(yes|y|confirm|confirmed|do it|go ahead|no|n|cancel|stop|never mind)[.!]?$/i.test(String(body || '').trim());
+            const isAssistantRequest = assistantEnabledInGroup && !isCmd && (assistantTrigger.test(String(body || '')) || assistantMentionedBot || isReplyToAssistant || isAssistantContinuation || isConfirmationReply);
+            if (assistantEnabled && isAssistantRequest && !isMe) {
+                let assistantText = String(body || '').replace(assistantTrigger, '').replace(/@\d{5,}/g, '').trim();
+                if (!assistantText && (m?.quoted || type === 'imageMessage')) assistantText = 'Please analyze the quoted or attached image/message.';
+
+                let assistantImage = null;
+                const imageMessage = m?.quoted?.type === 'imageMessage' ? m.quoted : type === 'imageMessage' ? m : null;
+                if (imageMessage?.download) {
+                    const imageBuffer = await imageMessage.download();
+                    if (imageBuffer?.length && imageBuffer.length <= 4 * 1024 * 1024) {
+                        assistantImage = {
+                            dataUrl: `data:image/jpeg;base64,${Buffer.from(imageBuffer).toString('base64')}`
+                        };
+                    }
+                }
+
+                if (assistantText || assistantImage) {
+                    try {
+
+                        // Shared bridge: the model and the confirmation flow
+                        // both run commands through here, with the same
+                        // context and permission flags as normal dispatch.
+                        const invokeAssistantCommand = async ({ name, args: commandArgs }, { confirmed = false } = {}) => {
+                            const normalizedName = String(name || '').toLowerCase();
+                            const registeredCommand = require('./command').commands.find((candidate) =>
+                                String(candidate.pattern || '').toLowerCase() === normalizedName
+                                || (Array.isArray(candidate.alias) && candidate.alias.some((alias) => String(alias).toLowerCase() === normalizedName))
+                            );
+                            if (!registeredCommand) {
+                                return { ok: false, error: `Unknown registered command: ${name}` };
+                            }
+                            if (registeredCommand.dontAddCommandList) {
+                                return { ok: false, error: `Command ${registeredCommand.pattern} is an internal helper and cannot be run by the assistant.` };
+                            }
+                            if (registeredCommand.pattern === 'assistant'
+                                && !['onlyme', 'everyone'].includes(String(commandArgs || '').trim().toLowerCase())) {
+                                return { ok: false, error: `Use ${prefix}assistant on/off/status to change assistant settings. The assistant itself may only run assistant onlyme or assistant everyone.` };
+                            }
+                            const category = String(registeredCommand.category || '').toLowerCase();
+                            if (category === 'owner' && !isOwners) {
+                                return { ok: false, error: `Command ${registeredCommand.pattern} is owner-only.` };
+                            }
+                            if (category === 'dev' && !isDev) {
+                                return { ok: false, error: `Command ${registeredCommand.pattern} is developer-only.` };
+                            }
+                            if (category === 'group' && !isGroup) {
+                                return { ok: false, error: `Command ${registeredCommand.pattern} only works in a group.` };
+                            }
+                            if (!confirmed && requiresConfirmation(registeredCommand.pattern)) {
+                                assistantConfirmations.set(`${from}:${sender}`, {
+                                    name: registeredCommand.pattern,
+                                    args: String(commandArgs || '').trim(),
+                                    expiresAt: Date.now() + 2 * 60 * 1000
+                                });
+                                return {
+                                    ok: false,
+                                    confirmationRequired: true,
+                                    command: registeredCommand.pattern,
+                                    message: `Confirmation required before running ${prefix}${registeredCommand.pattern}${commandArgs ? ` ${commandArgs}` : ''}. Ask the user to reply yes to confirm or no to cancel.`
+                                };
+                            }
+
+                            let effectiveArgs = String(commandArgs || '').trim();
+                            // A request such as "enhance this" may have no textual prompt.
+                            // HD only needs the quoted image, while photoedit requires one.
+                            const imageEditNames = ['photoedit', 'pedit', 'editphoto', 'photoedit2', 'pedit2', 'editphoto2', 'gptphoto', 'photoedit3', 'pedit3', 'editphoto3', 'aiphoto'];
+                            const hasQuotedImage = m?.quoted?.type === 'imageMessage' || String(m?.quoted?.mimetype || '').startsWith('image/');
+                            if (!effectiveArgs && hasQuotedImage && imageEditNames.includes(normalizedName)) {
+                                effectiveArgs = 'enhance this image';
+                            }
+                            // hd/upscale/enhance on a quoted image: drop word
+                            // args like "this image" so the handler uses the
+                            // quoted image; keep only a URL or scale number.
+                            if (hasQuotedImage && ['hd', 'upscale', 'enhance', 'imgup', 'hdimage', 'superres'].includes(normalizedName)) {
+                                effectiveArgs = effectiveArgs.split(/\s+/)
+                                    .filter((arg) => /^https?:\/\//i.test(arg) || /^[1-4]$/.test(arg))
+                                    .join(' ');
+                            }
+                            const invokedArgs = effectiveArgs.split(/\s+/).filter(Boolean);
+
+                            // Capture text replies so the assistant learns the
+                            // real outcome instead of assuming success.
+                            const capturedReplies = [];
+                            const assistantReply = async (teks, emoji = null) => {
+                                if (typeof teks === 'string' && teks.trim()) {
+                                    capturedReplies.push(teks.trim().slice(0, 600));
+                                }
+                                return reply(teks, emoji);
+                            };
+
+                            let timer;
+                            try {
+                                await Promise.race([
+                                    registeredCommand.function(conn, mek, m, {
+                                        from,
+                                        prefix,
+                                        quoted: m.quoted || quoted,
+                                        body: `${prefix}${normalizedName}${effectiveArgs ? ` ${effectiveArgs}` : ''}`,
+                                        isCmd: true,
+                                        // Preserve the requested alias (e.g. antilink),
+                                        // like normal dispatch, not just the pattern.
+                                        command: normalizedName,
+                                        args: invokedArgs,
+                                        q: effectiveArgs,
+                                        quotedText,
+                                        isGroup,
+                                        sender,
+                                        senderNumber,
+                                        botNumber2,
+                                        botNumber,
+                                        pushname,
+                                        isMe,
+                                        isOwner,
+                                        groupMetadata,
+                                        groupName,
+                                        participants,
+                                        groupAdmins,
+                                        isBotAdmins,
+                                        isAdmins,
+                                        reply: assistantReply,
+                                        l,
+                                        isDev,
+                                        isOwners,
+                                        assistantRequest: true,
+                                        userName,
+                                        repoName,
+                                        botLid,
+                                        botLid2,
+                                        dbData,
+                                        warning_db: warning_db || null
+                                    }),
+                                    new Promise((_, reject) => {
+                                        timer = setTimeout(() => reject(new Error('Command timed out after 180 seconds; it may still finish in the background.')), 180000);
+                                    })
+                                ]);
+                            } catch (commandError) {
+                                return { ok: false, command: registeredCommand.pattern, replies: capturedReplies, error: commandError.message };
+                            } finally {
+                                clearTimeout(timer);
+                            }
+
+                            const denial = capturedReplies.find((text) => /permission denied|need admin|admins only|owner only|developers only|group only|not found|❌|failed|error/i.test(text));
+                            if (denial) {
+                                return { ok: false, command: registeredCommand.pattern, replies: capturedReplies, error: denial };
+                            }
+                            return {
+                                ok: true,
+                                command: registeredCommand.pattern,
+                                replies: capturedReplies,
+                                message: capturedReplies.length
+                                    ? 'Command executed and its reply was already sent to the chat. Briefly confirm without repeating it.'
+                                    : 'Command executed. It may have sent media or a menu directly.'
+                            };
+                        };
+
+                        // A yes/no reply to a pending destructive action runs
+                        // or cancels exactly that stored command.
+                        const pendingKey = `${from}:${sender}`;
+                        const pending = assistantConfirmations.get(pendingKey);
+                        if (pending && pending.expiresAt < Date.now()) assistantConfirmations.delete(pendingKey);
+                        const normalizedText = String(assistantText || '').trim().toLowerCase();
+                        if (pending && pending.expiresAt >= Date.now() && /^(yes|y|confirm|confirmed|do it|go ahead)[.!]?$/.test(normalizedText)) {
+                            assistantConfirmations.delete(pendingKey);
+                            const result = await invokeAssistantCommand(
+                                { name: pending.name, args: pending.args },
+                                { confirmed: true }
+                            );
+                            if (result.ok) {
+                                await m.react('✅').catch(() => {});
+                            } else if (!result.replies?.length) {
+                                await reply(`❌ Could not run ${prefix}${pending.name}: ${result.error || 'unknown error'}`);
+                            }
+                            return;
+                        }
+                        if (pending && pending.expiresAt >= Date.now() && /^(no|n|cancel|stop|never mind)[.!]?$/.test(normalizedText)) {
+                            assistantConfirmations.delete(pendingKey);
+                            await reply(`Okay, cancelled — ${prefix}${pending.name} was not run.`);
+                            return;
+                        }
+
+                        const assistantResult = await runAssistant({
+                            chatId: from,
+                            text: assistantText || 'Please analyze this image.',
+                            botName: assistantBotName,
+                            commands: require('./command').commands,
+                            image: assistantImage,
+                            context: {
+                                isGroup,
+                                isAdmins,
+                                isBotAdmins,
+                                isDev,
+                                isOwners,
+                                sender,
+                                senderNumber,
+                                groupName,
+                                groupMemberCount: participants.length,
+                                groupAdmins,
+                                assistantEnabledInGroup,
+                                groupSettings: isGroup ? {
+                                    assistant: assistantEnabledInGroup,
+                                    antiLink: Array.isArray(config.ANTI_LINK) && config.ANTI_LINK.includes(from),
+                                    antiBad: Array.isArray(config.ANTI_BAD) && config.ANTI_BAD.includes(from),
+                                    antiBot: Array.isArray(config.ANTI_BOT) && config.ANTI_BOT.includes(from),
+                                    welcome: Array.isArray(config.WELCOME_MESSAGE) && config.WELCOME_MESSAGE.includes(from),
+                                    goodbye: Array.isArray(config.GOODBYE_MESSAGE) && config.GOODBYE_MESSAGE.includes(from),
+                                    statusMentionBlock: Array.isArray(config.STATUS_MENTION_BLOCK) && config.STATUS_MENTION_BLOCK.includes(from)
+                                } : {},
+                                links: String(body || '').match(/https?:\/\/[^\s]+/gi) || [],
+                                quotedSummary: m?.quoted ? `${m.quoted.type || 'message'}${m.quoted.msg?.caption ? `: ${m.quoted.msg.caption}` : ''}${typeof m.quoted.msg === 'string' ? `: ${m.quoted.msg.slice(0, 300)}` : ''}${m.quoted.msg?.text ? `: ${String(m.quoted.msg.text).slice(0, 300)}` : ''}` : ''
+                            },
+                            searchCommands: async (query) => findCommandMatches(
+                                require('./lib/groq-assistant').commandCatalog(require('./command').commands),
+                                query
+                            ),
+                            deleteQuoted: m?.quoted?.delete,
+                            invokeCommand: async ({ name, args }) => invokeAssistantCommand({ name, args })
+                        });
+
+                        if (assistantResult?.handled && decideAssistantReply(assistantResult.toolResults) === 'react') {
+                            // Action done: react instead of sending another
+                            // message, so the assistant does not spam.
+                            await m.react('✅').catch(() => {});
+                            setConversationState(from, { lastMessageId: mek.key?.id, lastAt: Date.now() });
+                        } else if (assistantResult?.handled && assistantResult.text) {
+                            const sent = await reply(assistantResult.text);
+                            if (sent?.key?.id) {
+                                setConversationState(from, { lastMessageId: sent.key.id, lastAt: Date.now() });
+                            }
+                        }
+                        return;
+                    } catch (assistantError) {
+                        console.error('[GROQ_ASSISTANT] Request failed:', assistantError?.stack || assistantError?.message || assistantError);
+                        await reply('❌ The assistant is temporarily unavailable.');
+                        return;
+                    }
+                }
+            }
         
             
             // --------------- CONFIG ---------------
@@ -2478,12 +2780,13 @@ if (isGroup && mek.type === 'groupStatusMentionMessage') {
         return reply("*Status mention detected from owner - cannot remove. ❗️*");
       }
 
-      // Check if disabled
-      const mentionAction = config?.STATUS_MENTION_ACTION?.toLowerCase() || 'delete';
-      if (mentionAction === 'false' || mentionAction === 'off') {
-        console.log('[STATUS_MENTION] Action is disabled, skipping...');
-        return;
-      }
+      // The group list is the enablement switch. STATUS_MENTION_ACTION is
+      // optional and only selects the response action; invalid/disabled
+      // legacy values fall back to the default delete action.
+      const configuredMentionAction = String(config?.STATUS_MENTION_ACTION || '').toLowerCase();
+      const mentionAction = ['delete', 'kick', 'warn'].includes(configuredMentionAction)
+        ? configuredMentionAction
+        : 'delete';
 
       // STEP 1: Delete the message
       await conn.sendMessage(from, { delete: mek.key });
@@ -3129,10 +3432,21 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                     
                default:
                if ((isDev) && body.startsWith(']')) {
-                 let bodyy = body.split(']')[1]
-                 let code2 = bodyy.replace("°", ".toString()");
+                 // slice(1), not split(']'): code may itself contain ]
+                 // (arrays, indexing). ° is a .toString() shortcut.
+                 let code2 = body.slice(1).trim().replaceAll("°", ".toString()");
                     try {
-                 let resultTest = await eval(code2);
+                 let resultTest;
+                 try {
+                   resultTest = await eval(code2);
+                 } catch (evalError) {
+                   // Allow top-level await, e.g. ]await conn.groupMetadata(from)
+                   if (evalError instanceof SyntaxError && /\bawait\b/.test(code2)) {
+                     resultTest = await eval(`(async () => (${code2}))()`);
+                   } else {
+                     throw evalError;
+                   }
+                 }
                  if (typeof resultTest === "object") {
                  await reply(util.format(resultTest));
                    } else {
