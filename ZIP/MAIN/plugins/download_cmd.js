@@ -1,6 +1,6 @@
 // ============================= R E Q U E S T =============================
 const config = require('../config');
-const { cmd } = require('../command');
+const { cmd, commands } = require('../command');
 const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, checkDailymotionLink, checkGDriveLink, getThumbnailFromUrl, resizeThumbnail, formatMessage} = require('../lib/functions')
 
 const fg = require('api-dylux');
@@ -334,7 +334,7 @@ cmd({
     category: "download",
     use: "song < Text or YT URL >",
     filename: __filename
-}, async (conn, m, mek, { from, q, reply, prefix }) => {
+}, async (conn, m, mek, { from, q, reply, prefix, assistantRequest }) => {
     try {
         
         if (!q) return await reply(ytMg, "❓");
@@ -342,6 +342,19 @@ cmd({
         const { video } = await searchYoutubeFromKeithApi(q.trim());
         const url = video.url;
         const title = video.title || "YouTube";
+
+        // Natural-language assistant requests should deliver the audio directly.
+        // The normal .play command remains interactive for human users.
+        if (assistantRequest) {
+            const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp3_dl");
+            if (!directDownloader) throw new Error("The direct audio downloader is unavailable.");
+            return await directDownloader.function(conn, m, mek, {
+                from,
+                q: `${url} AUDIO ${title}`,
+                reply
+            });
+        }
+
         const image = video.thumbnail || "";
         const timestamp = video.duration || "Unknown";
         const ago = video.published || "Unknown";
@@ -474,7 +487,7 @@ cmd({
     category: "download",
     use: "video < Text or YT URL >",
     filename: __filename
-}, async (conn, m, mek, { from, q, reply, prefix }) => {
+}, async (conn, m, mek, { from, q, reply, prefix, assistantRequest }) => {
     try {
         
         if (!q) return await reply(ytMg, "❓");
@@ -482,6 +495,20 @@ cmd({
         const { video } = await searchYoutubeFromKeithApi(q.trim());
         const url = video.url;
         const title = video.title || "YouTube";
+
+        // Natural-language assistant requests deliver the video directly
+        // at the default quality. No quality/format menu, no extra messages.
+        // The normal .video command remains interactive for human users.
+        if (assistantRequest) {
+            const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp4_dl");
+            if (!directDownloader) throw new Error("The direct video downloader is unavailable.");
+            return await directDownloader.function(conn, m, mek, {
+                from,
+                q: `${url} VIDEO`,
+                reply
+            });
+        }
+
         const image = video.thumbnail || "";
         const timestamp = video.duration || "Unknown";
         const ago = video.published || "Unknown";

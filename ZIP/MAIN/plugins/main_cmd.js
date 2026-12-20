@@ -398,6 +398,43 @@ async (conn, mek, m, { from, reply }) => {
     });
 
 cmd({
+    pattern: "uptime",
+    alias: ["up", "runtime"],
+    react: "⏱️",
+    desc: "Show how long the bot has been running",
+    category: "main",
+    use: "uptime",
+    filename: __filename
+}, async (conn, mek, m, { reply }) => {
+    try {
+        const startedAt = new Date(Date.now() - process.uptime() * 1000);
+        const totalSeconds = Math.floor(process.uptime());
+        const days = Math.floor(totalSeconds / 86400);
+        const hours = Math.floor((totalSeconds % 86400) / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        const uptimeText = [
+            days ? `${days}D` : "",
+            hours ? `${hours}H` : "",
+            minutes ? `${minutes}M` : "",
+            `${seconds}S`,
+        ].filter(Boolean).join(" ");
+        const info =
+            `╔═〘 ⏱️ ${toBold("UPTIME")} 〙═╗\n` +
+            `║\n` +
+            `║ ${toBold("Bot Uptime")}  【 ${uptimeText} 】\n` +
+            `║ ${toBold("Started")}     【 ${startedAt.toLocaleString()} 】\n` +
+            `║\n` +
+            `╚══════════════════╝\n` +
+            `> ${config.FOOTER}`;
+        await reply(info);
+    } catch (e) {
+        console.error("Error in uptime command:", e);
+        await reply(errorMg);
+    }
+});
+
+cmd({
     pattern: "menu",
     alias: ["panel", "cmds", "lits", "cmd"],
     react: "📑",
@@ -424,38 +461,43 @@ cmd({
             { id: "13", name: "📦Other", category: "other", logo: "" }
         ];
 
-        const dateAndTime = await getDateAndTime(config.TIME_ZONE || "Asia/Colombo");
-        const date = dateAndTime.date || "";
-        const time = dateAndTime.time || "";
         const hostname = dbData.HOST_NAME;
+        const botTitle = toBold(botName || "PRINCE-MDX V5");
+        const totalSeconds = Math.floor(process.uptime());
+        const uptimeText = [
+            Math.floor(totalSeconds / 86400) ? `${Math.floor(totalSeconds / 86400)}D` : "",
+            Math.floor((totalSeconds % 86400) / 3600) ? `${Math.floor((totalSeconds % 86400) / 3600)}H` : "",
+            Math.floor((totalSeconds % 3600) / 60) ? `${Math.floor((totalSeconds % 3600) / 60)}M` : "",
+            `${totalSeconds % 60}S`,
+        ].filter(Boolean).join(" ");
+        const commandCount = commands.filter((command) => !command.dontAddCommandList).length;
+        const short = (value, max = 14) => {
+            const text = String(value || "-");
+            return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+        };
+        const infoRow = (label, value) =>
+            `║ ${toBold(label)}${" ".repeat(Math.max(1, 10 - label.length))}【 ${value} 】\n`;
 
-        const botTitle = toBold(botName || "PRINCE-MDX");
-        
-        let menuText = `
-╭───❖ ${botTitle} ❖───╮
-│ ${toSmallCaps("Owner")}   : ${config.OWNER_NAME}
-│ ${toSmallCaps("Host")}    : ${hostname}
-│ ${toSmallCaps("Uptime")}  : ${runtime(process.uptime())}
-│ ${toSmallCaps("Prefix")}  : ${config.PREFIX}
-│ ${toSmallCaps("Time")}    : ${time}
-│ ${toSmallCaps("Date")}    : ${date}
-│ ${toSmallCaps("Categories")} : ${menuSections.length}
-╰──────────────────╯
-🟢 ${toBold("Deploy here")}👇
-> host.princetechn.com
-
-📂 ${toBold("Command Categories")}
-
-`;
+        // Compact dashboard, same design family as group/settings menus:
+        // one frame, short lines, no left-side emojis.
+        let menuText = `╔═〘 ${botTitle} 〙═╗\n║\n`;
+        menuText += infoRow("Owner", short(config.OWNER_NAME));
+        menuText += infoRow("Host", short(hostname));
+        menuText += infoRow("Uptime", uptimeText);
+        menuText += infoRow("Prefix", config.PREFIX);
+        menuText += infoRow("Commands", commandCount);
+        menuText += infoRow("Version", short(dbData.VERSION));
+        menuText += `║\n║ ${toBold("CATEGORIES")}\n`;
 
             menuSections.forEach(section => {
-                menuText += `• ${section.id}  *${section.name}*\n`;
+                const displayName = section.name.replace(/^[^\p{L}]+/u, "");
+                menuText += `║ ${section.id.padStart(2, " ")}  ${displayName}\n`;
             });
 
-            menuText += `
-────────────────
-${config.FOOTER}
-`;
+            menuText += `║\n║ ${toSmallCaps("reply e.g. 1")}\n`;
+            menuText += `║ ${toSmallCaps("deploy")}: host.princetechn.com\n`;
+            menuText += `╚══════════════════╝\n`;
+            menuText += `> ${config.FOOTER}`;
 
             const sentMsg = await conn.sendMessage(from, {
                 image: { url: config.LOGO },
@@ -771,16 +813,14 @@ cmd({
     pattern: "allmenu",
     alias: ["allpanel", "allcmds", "alllits", "allcmd"],
     react: "📂",
+    desc: "Show all commands grouped by category",
     category: "main",
     use: `allmenu`,
     filename: __filename
 }, async (conn, mek, m, { from, prefix, reply }) => {
     try {
-        const logo = config.LOGO;
         const categories = {};
         let total = 0;
-
-        // Group commands by category
         for (let cmd of commands) {
             if (!cmd.dontAddCommandList && cmd.pattern) {
                 total++;
@@ -788,35 +828,54 @@ cmd({
                 categories[cmd.category].push(cmd.pattern);
             }
         }
-         const dateAndTime = await getDateAndTime(config.TIME_ZONE || "Asia/Colombo");
-        const date = dateAndTime.date || '';
-        const time = dateAndTime.time || '';
-        const hostname = dbData.HOST_NAME;
+        const order = ["download", "search", "owner", "group", "convert", "main", "ai", "games", "fun", "logo", "anime", "sports", "other"];
+        const sortedCats = Object.keys(categories).sort((a, b) => {
+            const ai = order.indexOf(a), bi = order.indexOf(b);
+            return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+        });
+        const totalSeconds = Math.floor(process.uptime());
+        const uptimeText = [
+            Math.floor(totalSeconds / 86400) ? `${Math.floor(totalSeconds / 86400)}D` : "",
+            Math.floor((totalSeconds % 86400) / 3600) ? `${Math.floor((totalSeconds % 86400) / 3600)}H` : "",
+            Math.floor((totalSeconds % 3600) / 60) ? `${Math.floor((totalSeconds % 3600) / 60)}M` : "",
+            `${totalSeconds % 60}S`,
+        ].filter(Boolean).join(" ");
+        const short = (value, max = 14) => {
+            const text = String(value || "-");
+            return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+        };
+        const infoRow = (label, value) =>
+            `║ ${toBold(label)}${" ".repeat(Math.max(1, 10 - label.length))}【 ${value} 】\n`;
 
-        let responseMsg = `╔═❖🔹 ${toBold(botName || "PRINCE-MDX")} 🔹❖═╗\n`;
-responseMsg += `┃➠ ${toSmallCaps("Owner")}      : ${config.OWNER_NAME}\n`;      
-responseMsg += `┃➠ ${toSmallCaps("Platform")}   : ${hostname}\n`;
-responseMsg += `┃➠ ${toSmallCaps("Uptime")}     : ${runtime(process.uptime())}\n`;
-responseMsg += `┃➠ ${toSmallCaps("Prefix")}     : ${config.PREFIX}\n`;
-responseMsg += `┃➠ ${toSmallCaps("Time")}       : ${time}\n`;
-responseMsg += `┃➠ ${toSmallCaps("Date")}       : ${date}\n`;
-responseMsg += `┃➠ ${toSmallCaps("Total cmds")} : ${total}\n`;        
-responseMsg += `╚══════════════════╝\n`;
+        const catIcons = {
+            download: "📥", search: "🔎", owner: "👑", group: "👥",
+            convert: "🔁", main: "🏠", ai: "🤖", games: "🎮",
+            fun: "🎉", logo: "🎨", anime: "🎌", sports: "⚽", other: "📦",
+        };
 
-        // Build each section without descriptions
-        for (let cat of Object.keys(categories)) {
-            responseMsg += `\n╭━━━━❮ ${toBold(cat.toUpperCase())} ❯━⊷\n`;
-            for (let cmd of categories[cat]) {
-                responseMsg += `┃➠ ${toSmallCaps(cmd)}\n`;
+        // Royal crown design, ONE message only: info header plus every
+        // command. Sent as text because an image caption truncates long
+        // before 300+ commands.
+        let listMsg = `╭━━━ 👑 ━━━╮\n`;
+        listMsg += `  ${toBold(botName || "PRINCE-MDX V5")}\n`;
+        listMsg += `╰━━━ 👑 ━━━╯\n`;
+        listMsg += `✦ ${toBold("Owner")}: ${short(config.OWNER_NAME)}\n`;
+        listMsg += `✦ ${toBold("Host")}: ${short(dbData.HOST_NAME)}\n`;
+        listMsg += `✦ ${toBold("Uptime")}: ${uptimeText}\n`;
+        listMsg += `✦ ${toBold("Prefix")}: ${prefix}\n`;
+        listMsg += `✦ ${toBold("Commands")}: ${total}\n`;
+        listMsg += `✦ ${toBold("Version")}: ${short(dbData.VERSION)}\n`;
+        for (let cat of sortedCats) {
+            listMsg += `\n❖ ── ${catIcons[cat] || "✦"} ${toBold(cat.toUpperCase())} ── ❖\n`;
+            for (let name of categories[cat]) {
+                listMsg += `✧ ${prefix}${name}\n`;
             }
-            responseMsg += `╰━━━━━━━━━━━━━━━━━⊷\n`;
         }
-
-        responseMsg += `\n${config.FOOTER}`;
+        listMsg += `\n👑 ${config.FOOTER}`;
 
         await conn.sendMessage(from, {
-            image: { url: logo },
-            caption: responseMsg
+            image: { url: config.LOGO },
+            caption: listMsg
         }, { quoted: mek });
 
     } catch (e) {

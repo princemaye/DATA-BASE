@@ -961,7 +961,7 @@ cmd(
         try {
             if (!isOwners) return await reply(ownerMg);
 
-            const header = `╔════〘 ${toBold("SETTINGS")} 〙════╗\n`;
+            const header = `╔═〘 ⚙️ ${toBold("SETTINGS")} 〙═╗\n║\n`;
 
             const settingsList = [
                 {
@@ -985,8 +985,8 @@ cmd(
                 {
                     key: "STATUS_MENTION_ACTION",
                     name: "Status Mention",
-                    options: ["delete", "kick", "warn", "false"],
-                    desc: "Action when bot is mentioned in status",
+                    options: ["delete", "kick", "warn"],
+                    desc: "Optional action when a group blocks status mentions",
                 },
                 {
                     key: "ANTI_CALL_ACTION",
@@ -1029,12 +1029,6 @@ cmd(
                     name: "React Status",
                     type: "boolean",
                     desc: "Automatically react to status updates",
-                },
-                {
-                    key: "AUTO_SEND_WELCOME_MESSAGE",
-                    name: "Welcome Msg",
-                    type: "boolean",
-                    desc: "Send welcome message to new group members",
                 },
                 {
                     key: "AUTO_VOICE",
@@ -1122,26 +1116,59 @@ cmd(
                 },
             ];
 
-            let info = header + `\n`;
+            // Compact dashboard, same design as the group settings menu:
+            // one frame, icon + name + current-value pill per setting.
+            const icons = {
+                ANTI_CALL: "📞", ANTI_LINK_ACTION: "🔗", ANTI_BAD_ACTION: "🤬",
+                STATUS_MENTION_ACTION: "📵", ANTI_CALL_ACTION: "☎️",
+                ANTI_DELETE: "🗑️", AUTO_REACT: "💟", AUTO_BLOCK: "⛔",
+                AUTO_READ_MESSAGE: "✔️", AUTO_READ_STATUS: "👀",
+                AUTO_REACT_STATUS: "❤️", AUTO_VOICE: "🎙️", AUTO_STICKER: "🏷️",
+                AUTO_REPLY: "💬", AUTO_RECORDING: "⏺️", AUTO_TYPING: "⌨️",
+                ALLWAYS_ONLINE: "🟢", WORK_TYPE: "🌐", LANG: "🗣️",
+                AI_MODE: "🧠", OWNER_REACT: "👑", XVIDEO_DL: "🔞",
+                MOVIE_DL: "🎬", ANTI_DELETE_WORK: "♻️", ANTI_MENTION: "🔕",
+            };
+            let info = header;
             const numrep = [];
 
             settingsList.forEach((s, i) => {
                 const idx = i + 1;
-                info += `╭━━❮ ${toBold(s.name)} ❯━━╮\n`;
+                const current = config[s.key];
+                const isOn = current === true || String(current).toLowerCase() === "true";
+                const shortLabels = {
+                    only_group: "group", only_inbox: "inbox",
+                    only_me: "me", only_owners: "owners", disable: "off",
+                };
+                const pill = s.type === "boolean"
+                    ? (isOn ? "ON ✅" : "OFF")
+                    : String(shortLabels[String(current || s.options[0]).toLowerCase()] || current || s.options[0]).toUpperCase();
+                const padding = " ".repeat(Math.max(1, 15 - s.name.length));
+                info += `║ ${toBold(s.name)}${padding}【 ${pill} 】\n`;
                 if (s.type === "boolean") {
-                    info += `┃ ${idx}.1  ${toSmallCaps("enable")}\n`;
-                    info += `┃ ${idx}.2  ${toSmallCaps("disable")}\n`;
+                    info += `║    └ ${idx}.1 ${toSmallCaps("on")}  ·  ${idx}.2 ${toSmallCaps("off")}\n`;
                     numrep.push(`${idx}.1 ${prefix}setenv ${s.key} true`);
                     numrep.push(`${idx}.2 ${prefix}setenv ${s.key} false`);
                 } else if (s.options) {
+                    // Short display labels and max two choices per line, so
+                    // long option rows (Work Mode, Link Guard, ...) never
+                    // wrap on WhatsApp and break the frame. The reply
+                    // numbers and saved values stay exactly the same.
+                    const choices = s.options.map((opt, oi) =>
+                        `${idx}.${oi + 1} ${toSmallCaps(shortLabels[opt] || opt)}${String(current).toLowerCase() === opt.toLowerCase() ? " ✅" : ""}`);
+                    // One choice per line: never wraps, never scattered.
+                    choices.forEach((choice, ci) => {
+                        const branch = ci === choices.length - 1 ? "└" : "├";
+                        info += `║    ${branch} ${choice}\n`;
+                    });
                     s.options.forEach((opt, oi) => {
-                        info += `┃ ${idx}.${oi + 1}  ${toSmallCaps(opt)}\n`;
                         numrep.push(`${idx}.${oi + 1} ${prefix}setenv ${s.key} ${opt}`);
                     });
                 }
-                info += `╰━━━━━━━━━━━╯\n`;
             });
 
+            info += `║\n║ ${toSmallCaps("reply e.g. 1.1")}\n`;
+            info += `╚══════════════════╝\n`;
             info += `> ${config.FOOTER}`;
 
             const sentMsg = await conn.sendMessage(from, { image: { url: config.LOGO }, caption: info },

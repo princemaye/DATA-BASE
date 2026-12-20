@@ -303,6 +303,7 @@ cmd(
                     "STATUS_MENTION_BLOCK",
                     "WELCOME_MESSAGE",
                     "GOODBYE_MESSAGE",
+                    "ASSISTANT_GROUPS",
                 ];
 
                 for (const settingName of allSettings) {
@@ -330,6 +331,7 @@ cmd(
                     "STATUS_MENTION_BLOCK",
                     "WELCOME_MESSAGE",
                     "GOODBYE_MESSAGE",
+                    "ASSISTANT_GROUPS",
                 ].includes(setting)
             ) {
                 // List specific setting
@@ -377,7 +379,8 @@ cmd(
                 resultMessage +=
                     "• `.listgroups WELCOME_MESSAGE` - Show groups with Welcome Message\n";
                 resultMessage +=
-                    "• `.listgroups GOODBYE_MESSAGE` - Show groups with Goodbye Message\n\n";
+                    "• `.listgroups GOODBYE_MESSAGE` - Show groups with Goodbye Message\n" +
+                    "• `.listgroups ASSISTANT_GROUPS` - Show groups with AI Assistant enabled\n\n";
                 resultMessage +=
                     "*Note:* This checks the database table: " + tableName;
             }
@@ -393,43 +396,95 @@ cmd(
 cmd(
     {
         pattern: "group",
-        alias: ["gpsetting", "gpmenu", "welcome", "antilink"],
+        alias: [
+            "gpsetting", "gpmenu",
+            "welcome", "welcomemessage", "welcome-message",
+            "goodbye", "goodbyemessage", "goodbye-message",
+            "antilink", "anti-link",
+            "antibad", "anti-bad", "antibadword", "anti-bad-word",
+            "antibot", "anti-bot",
+            "statusmention", "status-mention", "statusmentionblock", "status-mention-block",
+            "antidelete", "anti-delete"
+        ],
         react: "👨‍🔧",
-        desc: "Group settings menu",
+        desc: "Group settings menu; aliases antilink/antibad/antibot/statusmention/welcome/goodbye accept on, off, or status to toggle that protection directly in this group",
         category: "group",
-        use: "group",
+        use: "group | antilink on/off/status",
         filename: __filename,
     },
     async (
         conn,
         m,
         mek,
-        { from, q, reply, isGroup, isAdmins, isBotAdmins, isDev, prefix },
+        { from, q, reply, isGroup, isAdmins, isBotAdmins, isDev, isOwners, prefix, command, assistantRequest },
     ) => {
         try {
             if (!isGroup) return reply(groupOnly);
-            if (!isAdmins) return reply(needAdmin);
+            if (!isAdmins && !isOwners && !isDev) return reply(needAdmin);
 
-            if (!isBotAdmins) return reply(giveMeAdmin);
+            // Direct toggles: .antilink on/off/status (and the other
+            // protection aliases) act immediately instead of opening the
+            // menu. This is what the assistant runs when a developer says
+            // "don't allow links in this group". Bare .antilink from a
+            // human still opens the settings menu below.
+            const directToggles = {
+                antilink: "ANTI_LINK", "anti-link": "ANTI_LINK",
+                antibad: "ANTI_BAD", "anti-bad": "ANTI_BAD",
+                antibadword: "ANTI_BAD", "anti-bad-word": "ANTI_BAD",
+                antibot: "ANTI_BOT", "anti-bot": "ANTI_BOT",
+                statusmention: "STATUS_MENTION_BLOCK",
+                "status-mention": "STATUS_MENTION_BLOCK",
+                statusmentionblock: "STATUS_MENTION_BLOCK",
+                "status-mention-block": "STATUS_MENTION_BLOCK",
+                welcome: "WELCOME_MESSAGE", welcomemessage: "WELCOME_MESSAGE",
+                "welcome-message": "WELCOME_MESSAGE",
+                goodbye: "GOODBYE_MESSAGE", goodbyemessage: "GOODBYE_MESSAGE",
+                "goodbye-message": "GOODBYE_MESSAGE",
+            };
+            const directKey = directToggles[String(command || "").toLowerCase()];
+            if (directKey) {
+                let action = String(q || "").trim().toLowerCase();
+                if (!action && assistantRequest) action = "on";
+                if (["on", "off", "enable", "disable", "status"].includes(action)) {
+                    const enabledHere = Array.isArray(config[directKey]) && config[directKey].includes(from);
+                    if (action === "status") {
+                        return reply(`🛡️ *${directKey}* in this group: ${enabledHere ? "✅ Enabled" : "❌ Disabled"}`);
+                    }
+                    const turnOn = action === "on" || action === "enable";
+                    if (turnOn === enabledHere) {
+                        if (!assistantRequest) {
+                            await reply(`🛡️ *${directKey}* is already ${turnOn ? "enabled ✅" : "disabled ❌"} in this group.`);
+                        }
+                        return;
+                    }
+                    // Assistant requests stay quiet; index.js reacts ✅.
+                    const quietReply = assistantRequest ? async () => {} : reply;
+                    await updateEnv(tableName, directKey, from, from, mek, conn, quietReply, !turnOn);
+                    return;
+                }
+            }
 
             const settings = [
-                { name: "Anti Link", key: "ANTI_LINK" },
-                { name: "Anti Bad Word", key: "ANTI_BAD" },
-                { name: "Anti Bot", key: "ANTI_BOT" },
-                { name: "Status Mention Block", key: "STATUS_MENTION_BLOCK" },
-                { name: "Welcome Message", key: "WELCOME_MESSAGE" },
-                { name: "Goodbye Message", key: "GOODBYE_MESSAGE" },
+                { name: "Anti Link", key: "ANTI_LINK", icon: "🔗" },
+                { name: "Anti Bad Word", key: "ANTI_BAD", icon: "🤬" },
+                { name: "Anti Bot", key: "ANTI_BOT", icon: "🤖" },
+                { name: "Status Mention", key: "STATUS_MENTION_BLOCK", icon: "📵" },
+                { name: "Welcome", key: "WELCOME_MESSAGE", icon: "👋" },
+                { name: "Goodbye", key: "GOODBYE_MESSAGE", icon: "🚪" },
+                { name: "AI Assistant", key: "ASSISTANT_GROUPS", icon: "🧠" },
             ];
 
-            let info = `╔════〘 ${toBold("GROUP SETTINGS")} 〙════╗\n\n`;
+            // Compact dashboard: one frame, one setting per block,
+            // status pill readable at a glance.
+            let info = `╔═〘 ⚙️ ${toBold("GROUP SETTINGS")} 〙═╗\n║\n`;
             const numrep = [];
 
             for (let i = 0; i < settings.length; i++) {
                 const idx = i + 1;
-                info += `╭━━❮ ${toBold(settings[i].name)} ❯━━╮\n`;
-                info += `┃ ${idx}.1  ${toSmallCaps("enable")}\n`;
-                info += `┃ ${idx}.2  ${toSmallCaps("disable")}\n`;
-                info += `╰━━━━━━━━━━━╯\n`;
+                const isEnabledHere = Array.isArray(config[settings[i].key]) && config[settings[i].key].includes(from);
+                const padding = " ".repeat(Math.max(1, 15 - settings[i].name.length));
+                info += `║ ${toBold(settings[i].name)}${padding}【 ${isEnabledHere ? "ON ✅" : "OFF"} 】\n`;
+                info += `║    └ ${idx}.1 ${toSmallCaps("on")}  ·  ${idx}.2 ${toSmallCaps("off")}\n`;
                 numrep.push(
                     `${idx}.1 ${prefix}gp_setting set ${settings[i].key}`,
                 );
@@ -438,7 +493,9 @@ cmd(
                 );
             }
 
-            info += `\n> ${config.FOOTER}`;
+            info += `║\n║ ${toSmallCaps("reply e.g. 1.1")}\n`;
+            info += `╚══════════════════╝\n`;
+            info += `> ${config.FOOTER}`;
 
             const sentMsg = await conn.sendMessage(
                 from,
@@ -458,6 +515,72 @@ cmd(
     },
 );
 
+
+cmd(
+    {
+        pattern: "assistant",
+        alias: ["chatbot", "aiassistant", "assistantmode"],
+        react: "🤖",
+        desc: "Enable or disable the AI chatbot assistant in this group; onlyme restricts replies to you alone, everyone removes that restriction",
+        category: "group",
+        use: "assistant on | off | status | onlyme | everyone",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, q, reply, isGroup, isAdmins, isOwners, isDev, prefix, senderNumber, assistantRequest }) => {
+        try {
+            if (!isGroup) {
+                return reply("🤖 The AI assistant is developers-only. In private chat a developer can use it anytime; in a group, an admin must also enable it with *" + prefix + "assistant on*.");
+            }
+            const action = String(q || "").trim().toLowerCase();
+            const enabledGroups = Array.isArray(config.ASSISTANT_GROUPS) ? config.ASSISTANT_GROUPS : [];
+            const isEnabledHere = enabledGroups.includes(from);
+
+            const onlyMe = config.ASSISTANT_ONLY_ME && typeof config.ASSISTANT_ONLY_ME === "object" ? config.ASSISTANT_ONLY_ME : {};
+            if (action === "onlyme" || action === "everyone") {
+                if (!isDev) return reply("🤖 Only a developer can set who the assistant replies to.");
+                const updatedOnlyMe = { ...onlyMe };
+                if (action === "onlyme") updatedOnlyMe[from] = String(senderNumber || "").replace(/\D/g, "");
+                else delete updatedOnlyMe[from];
+                await ymd_db.input(tableName, "ASSISTANT_ONLY_ME", updatedOnlyMe);
+                config.ASSISTANT_ONLY_ME = updatedOnlyMe;
+                if (assistantRequest) return;
+                return reply(action === "onlyme"
+                    ? "🤖 *Only-me mode on.* In this group I will only reply to you, not to anyone else."
+                    : "🤖 *Only-me mode off.* In this group I will reply to developers again.");
+            }
+            if (!action || action === "status") {
+                return reply(
+                    "🤖 *AI Assistant in this group:* " + (isEnabledHere ? "✅ Enabled" : "❌ Disabled") +
+                    (onlyMe[from] ? "\n🔒 Only-me mode: I only reply to +" + onlyMe[from] + " here." : "") + "\n" +
+                    (isEnabledHere
+                        ? "A developer can mention me or start a message with my name and ask me to do something."
+                        : "An admin can enable it with *" + prefix + "assistant on* or from the *" + prefix + "group* settings menu.")
+                );
+            }
+            if (!["on", "off", "enable", "disable"].includes(action)) {
+                return reply("🤖 Usage: *" + prefix + "assistant on*, *" + prefix + "assistant off*, or *" + prefix + "assistant status*");
+            }
+            if (!isAdmins && !isOwners && !isDev) return reply(needAdmin);
+
+            const turnOn = action === "on" || action === "enable";
+            if (turnOn === isEnabledHere) {
+                return reply("🤖 The AI assistant is already " + (turnOn ? "enabled ✅" : "disabled ❌") + " in this group.");
+            }
+            const updated = turnOn
+                ? [...enabledGroups, from]
+                : enabledGroups.filter((groupId) => groupId !== from);
+            await ymd_db.input(tableName, "ASSISTANT_GROUPS", updated);
+            config.ASSISTANT_GROUPS = updated;
+            return reply(turnOn
+                ? "🤖 *AI Assistant enabled in this group ✅*\nDevelopers can mention me or start a message with my name — for example, ask me to play a song, list members, or tag everyone."
+                : "🤖 *AI Assistant disabled in this group ❌*\nI will not respond to assistant requests here until an admin enables it again.");
+        } catch (e) {
+            console.log(e);
+            await reply(errorMg, "❌");
+        }
+    },
+);
+
 cmd(
     {
         pattern: "gp_setting",
@@ -469,15 +592,30 @@ cmd(
         conn,
         m,
         mek,
-        { from, q, reply, isGroup, isAdmins, isBotAdmins, isDev },
+        { from, q, reply, isGroup, isAdmins, isBotAdmins, isDev, isOwners },
     ) => {
         try {
             if (!isGroup) return reply(groupOnly);
-            if (!isAdmins) return reply(needAdmin);
+            if (!isAdmins && !isOwners && !isDev) return reply(needAdmin);
 
-            if (!isBotAdmins) return reply(giveMeAdmin);
             const action = q.split(" ")[0];
             const actionConfig = q.split(" ")[1];
+            const groupSettingKeys = [
+                "ANTI_LINK", "ANTI_BAD", "ANTI_BOT", "STATUS_MENTION_BLOCK",
+                "WELCOME_MESSAGE", "GOODBYE_MESSAGE", "ASSISTANT_GROUPS",
+            ];
+            if (groupSettingKeys.includes(actionConfig)) {
+                await updateEnv(
+                    tableName, actionConfig, from, from, mek, conn, reply,
+                    action !== "set",
+                );
+                if (actionConfig === "ASSISTANT_GROUPS") {
+                    await reply(action === "set"
+                        ? "🤖 *AI Assistant enabled in this group.* Mention me or start a message with my name to ask me to do things."
+                        : "🤖 *AI Assistant disabled in this group.* I will not respond to assistant requests here.");
+                }
+                return;
+            }
 
             if (actionConfig === "ANTI_LINK") {
                 if (action === "set") {
@@ -1314,6 +1452,15 @@ cmd(
                 users = mek.quoted.sender;
             } else if (mek?.msg?.contextInfo?.mentionedJid[0]) {
                 users = mek?.msg?.contextInfo?.mentionedJid[0];
+            } else if (q) {
+                const digits = String(q).replace(/[^0-9]/g, "");
+                const target = participants.find((member) => {
+                    const ids = [member.id, member.jid, member.pn, member.phoneNumber]
+                        .filter(Boolean)
+                        .map((value) => String(value));
+                    return ids.some((value) => value === q.trim() || value.split("@")[0].replace(/[^0-9]/g, "") === digits);
+                });
+                users = target?.id || target?.jid || target?.pn;
             }
 
             if (!users) return reply(removeUserReplyError);
@@ -1775,6 +1922,50 @@ cmd(
         } catch (e) {
             console.log(e);
             await reply(errorMg, "❌");
+        }
+    },
+);
+
+cmd(
+    {
+        pattern: "participants",
+        alias: ["members", "listmembers", "listparticipants", "memberlist"],
+        react: "👥",
+        desc: "List all participants in the current group",
+        category: "group",
+        use: "participants",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, isGroup, isAdmins, isDev, groupMetadata, reply }) => {
+        try {
+            if (!isGroup) return reply(groupOnly);
+            if (!isAdmins && !isDev) return reply(needAdmin);
+
+            const members = groupMetadata?.participants || [];
+            if (!members.length) return reply("❌ No group participants were found.");
+
+            const lines = members.map((member, index) => {
+                const jid = member.id || member.jid || member.pn || "unknown";
+                const number = String(jid).split("@")[0];
+                const label = member.notify || member.name || member.pushName || number;
+                const role = member.admin === "admin" || member.admin === "superadmin" ? " 👑" : "";
+                return `${index + 1}. ${label} — ${number}${role}`;
+            });
+            const header = `👥 *${groupMetadata?.subject || "Group"} Participants*\nTotal: ${members.length}\n\n`;
+            const chunks = [];
+            let current = header;
+            for (const line of lines) {
+                if ((current + line + "\n").length > 3500) {
+                    chunks.push(current);
+                    current = "";
+                }
+                current += `${line}\n`;
+            }
+            if (current.trim()) chunks.push(current);
+            for (const chunk of chunks) await reply(chunk);
+        } catch (error) {
+            console.error("participants command error:", error);
+            await reply(`❌ Could not list participants: ${error.message}`);
         }
     },
 );

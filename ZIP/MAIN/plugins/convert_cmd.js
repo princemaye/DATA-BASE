@@ -12,6 +12,8 @@ const { spawn, execSync } = require('child_process');
 const os = require('os');
 const path = require('path');
 const { PRINCE_API_KEY } = require('../lib/prince-api');
+const emojiMixerModule = require('emoji-mixer');
+const getEmojiMixUrl = emojiMixerModule.default || emojiMixerModule;
 
 // Find ffmpeg — bundled binary first, then system PATH fallback
 function findFfmpeg() {
@@ -910,20 +912,24 @@ cmd({
     let tempPath;
     try {
         const args = String(q || "").trim().split(/\s+/).filter(Boolean);
-        let imageUrl = args[0];
-        const scale = args[1] || "2";
+        // The assistant may pass words like "enhance this image" as args.
+        // Only a real URL counts as an image URL; anything else means
+        // "use the quoted image". Scale is any standalone 1-4 argument.
+        let imageUrl = args.find((arg) => /^https?:\/\//i.test(arg));
+        const scale = args.find((arg) => /^[1-4]$/.test(arg)) || "2";
 
         // When no URL is supplied, accept an image quoted with .hd/.upscale.
-        if (!imageUrl && quoted) {
-            const quotedType = quoted.type || quoted.mtype || "";
-            const quotedMime = quoted.mimetype || quoted.msg?.mimetype || "";
+        const quotedImage = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : quoted);
+        if (!imageUrl && quotedImage) {
+            const quotedType = quotedImage.type || quotedImage.mtype || "";
+            const quotedMime = quotedImage.mimetype || quotedImage.msg?.mimetype || "";
             const isImage = quotedType.includes("image") || quotedMime.startsWith("image/");
 
             if (!isImage) {
                 return reply("📌 Reply to an image with .hd or .upscale.", "⚠️");
             }
 
-            const buffer = await quoted.download();
+            const buffer = await quotedImage.download();
             if (!buffer?.length) throw new Error("Could not download the quoted image");
 
             const detected = await fileType.fromBuffer(buffer).catch(() => null);
@@ -1170,16 +1176,18 @@ cmd({
     try {
         if (!q) return reply("📌 Provide two emojis separated by +\nExample: .emomix 😹+😂");
 
-        const res = await axios.get(
-            `https://levanter.onrender.com/emix?q=${encodeURIComponent(q)}`,
-            { timeout: 15000 }
-        );
-
-        if (!res.data?.status || !res.data?.result) {
-            return reply("❌ Failed to generate emoji mix. Try a different emoji combo.");
+        const emojis = q.split("+").map((emoji) => emoji.trim()).filter(Boolean);
+        if (emojis.length !== 2) {
+            return reply("📌 Provide exactly two emojis separated by +\nExample: .emomix 🔥+😃");
         }
 
-        const sticker = new Sticker(res.data.result, {
+        const mixUrl = getEmojiMixUrl(emojis[0], emojis[1], true);
+        const imageRes = await axios.get(mixUrl, {
+            responseType: "arraybuffer",
+            timeout: 20000,
+        });
+
+        const sticker = new Sticker(Buffer.from(imageRes.data), {
             pack: pushname || "EmojiMix",
             author: `${botName || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`,
             type: StickerTypes.FULL,
@@ -1193,7 +1201,7 @@ cmd({
 
     } catch (e) {
         console.log("EmoMix Error:", e?.message || e);
-        await reply("❌ Error generating emoji mix.");
+        await reply(`❌ Could not mix those emojis. ${e?.message || "Try another supported combination."}`);
     }
 });
 
