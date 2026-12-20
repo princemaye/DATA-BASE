@@ -16,7 +16,6 @@ let inputConfig = {
   AUTO_READ_MESSAGE: "false",
   AUTO_READ_STATUS: "false",
   AUTO_REACT_STATUS: "false",
-  AUTO_SEND_WELLCOME_MESSAGE: "true",
   WELLCOME_MESSAGE: [],
   AUTO_VOICE: "false",
   AUTO_STICKER: "false",
@@ -71,7 +70,9 @@ let inputConfig = {
   ANTI_GROUP_MENTION_ACTION: "delete",
   STATUS_MENTION_ACTION: "delete",
   STATUS_MENTION_BLOCK: [],
-  GOODBYE_MESSAGE: []
+  GOODBYE_MESSAGE: [],
+  ASSISTANT_GROUPS: [],
+  ASSISTANT_ONLY_ME: {}
 };
 
 class GitHubUserData {
@@ -258,7 +259,6 @@ class GitHubUserData {
     config.AUTO_READ_MESSAGE = get.AUTO_READ_MESSAGE || "false";
     config.AUTO_READ_STATUS = get.AUTO_READ_STATUS || "false";
     config.AUTO_REACT_STATUS = get.AUTO_REACT_STATUS || "false";
-    config.AUTO_SEND_WELLCOME_MESSAGE = get.AUTO_SEND_WELLCOME_MESSAGE || "false";
     config.WELLCOME_MESSAGE = get.WELLCOME_MESSAGE || [];
     config.AUTO_VOICE = get.AUTO_VOICE || "false";
     config.AUTO_STICKER = get.AUTO_STICKER || "false";
@@ -311,6 +311,8 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
     config.STATUS_MENTION_BLOCK = get.STATUS_MENTION_BLOCK || [];
     config.GOODBYE_MESSAGE = get.GOODBYE_MESSAGE || [];
     config.WELCOME_MESSAGE = get.WELCOME_MESSAGE || [];
+    config.ASSISTANT_GROUPS = Array.isArray(get.ASSISTANT_GROUPS) ? get.ASSISTANT_GROUPS : [];
+    config.ASSISTANT_ONLY_ME = get.ASSISTANT_ONLY_ME && typeof get.ASSISTANT_ONLY_ME === 'object' && !Array.isArray(get.ASSISTANT_ONLY_ME) ? get.ASSISTANT_ONLY_ME : {};
 
     // Restore any per-group custom welcome/goodbye messages saved by setwelcomemsg/setgoodbyemsg
     for (const [k, v] of Object.entries(get)) {

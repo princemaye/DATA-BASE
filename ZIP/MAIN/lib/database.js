@@ -19,7 +19,6 @@ let inputConfig = {
   AUTO_READ_MESSAGE: "false",
   AUTO_READ_STATUS: "false",
   AUTO_REACT_STATUS: "false",
-  AUTO_SEND_WELLCOME_MESSAGE: "false",
   WELLCOME_MESSAGE: [],
   AUTO_VOICE: "false",
   AUTO_STICKER: "false",
@@ -190,7 +189,6 @@ async input(tableName, key, setting, data, append = false) {
     config.AUTO_READ_MESSAGE = get.AUTO_READ_MESSAGE || "false";
     config.AUTO_READ_STATUS = get.AUTO_READ_STATUS || "false";
     config.AUTO_REACT_STATUS = get.AUTO_REACT_STATUS || "false";
-    config.AUTO_SEND_WELLCOME_MESSAGE = get.AUTO_SEND_WELLCOME_MESSAGE || "false";
     config.WELLCOME_MESSAGE = get.WELLCOME_MESSAGE || [];
     config.AUTO_VOICE = get.AUTO_VOICE || "false";
     config.AUTO_STICKER = get.AUTO_STICKER || "false";
