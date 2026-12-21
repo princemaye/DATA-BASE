@@ -8,12 +8,14 @@ const si = require('systeminformation');
 //const emojiRegex = require('emoji-regex');
 const emojiRegex = require('emoji-regex').default;
 const { storenumrepdata } = require('../lib/numreply-db');
+const { displayPrefix } = require('../lib/prefix');
 
 
 const DBM = require("../lib/database");
 const dbData = require("../lib/config");
 const ymd_db = new DBM();
-const botName = config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
+const getBotName = () =>
+    config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
 
 // ============================= C U S T O M   F O N T S =============================
 const { toSmallCaps, toBold } = require('../lib/fonts');
@@ -89,7 +91,7 @@ cmd({
               ? formatMessage(config.ALIVE_MESSAGE,{ user, date, time, version, memUsage, hostname, runtime, prefix, ownerName, ownerNumber }) :
   `*${greeting}, ${user}!* 🌟\n\n` +
   `╭━━━━━━━━━━━━━━━━╮\n` +
-  `┃  ⚡ *${botName || 'Prince MDX'}*\n` +
+  `┃  ⚡ *${getBotName() || 'Prince MDX'}*\n` +
   `┃  _I'm alive and running smooth!_\n` +
   `╰━━━━━━━━━━━━━━━━╯\n\n` +
   `┌─❒ *ʙᴏᴛ sᴛᴀᴛᴜs*\n` +
@@ -144,7 +146,7 @@ async (conn, mek, m, { from, prefix, pushname, reply, isOwners }) => {
         const msgText = `🛠️ *Alive Message Keys Guide*\n\n` +
             `You can use the following variables in your *ALIVE_MESSAGE*:\n\n` +
             keysList.map(k => "🔹 " + k).join("\n") +
-            `\n\n📌 After setting the message, use *${prefix}apply* to apply changes.\n` +
+            `\n\n📌 After setting the message, use *${prefix}setenv* to apply changes.\n` +
             "\n💡 *Example:* \nHello ${userTag}, I'm alive at ${time} on ${date}!\n";
 
         const sentMsg = await conn.sendMessage(from, {
@@ -199,7 +201,7 @@ async (conn, mek, m, { from, pushname, reply }) => {
     try {
         const princeRepo = dbData.REPO.replace("https://github.com/", "").replace(/\/$/, "");
         const ownerName = config.OWNER_NAME || "PRINCE";
-        const bName = botName || "PRINCE-MDX";
+        const bName = getBotName() || "PRINCE-MDX";
 
         const response = await fetch(`https://api.github.com/repos/${princeRepo}`);
         const repoData = await response.json();
@@ -368,23 +370,40 @@ async (conn, mek, m, { from, reply }) => {
             const date = dateAndTime.date || '';
             const time = dateAndTime.time || '';
             
-            const infomsg = `
-╭━━ ${botName || "PRINCE-MDX"} SYSTEM ━━╮
-┃➠ ${platform}      : ${plat}
-┃➠ ${upLang}        : ${runtime(process.uptime())}
-┃➠ ${ramLang}     : ${(process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2)}MB / ${Math.round(require('os').totalmem() / 1024 / 1024)}MB
-┃➠ ${versionLang}       : ${dbData.VERSION}
-┃➠ ${cpuLang}     : ${ccp.speed} GHz
-┃➠ ${engiLang}        : ${cinfo}
-┃➠ ${dateLang}          : ${date}
-┃➠ ${timeLang}          : ${time}
+            const totalSeconds = Math.floor(process.uptime());
+            const uptimeText = [
+                Math.floor(totalSeconds / 86400) ? `${Math.floor(totalSeconds / 86400)}D` : "",
+                Math.floor((totalSeconds % 86400) / 3600) ? `${Math.floor((totalSeconds % 86400) / 3600)}H` : "",
+                Math.floor((totalSeconds % 3600) / 60) ? `${Math.floor((totalSeconds % 3600) / 60)}M` : "",
+                `${totalSeconds % 60}S`,
+            ].filter(Boolean).join(" ");
+            const short = (value, max = 14) => {
+                const text = String(value || "-");
+                return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+            };
+            const infoRow = (label, value) =>
+                `║ ${toBold(label)}${" ".repeat(Math.max(1, 10 - label.length))}【 ${value} 】\n`;
+            const ramText = `${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)}/${Math.round(os.totalmem() / 1024 / 1024)} MB`;
 
-╭────────────────
-┃➠ ʙᴏᴛ ʀᴜɴɴɪɴɢ ꜱᴍᴏᴏᴛʜʟʏ!
-╰────────────────
-`;
-    
-            const imageUrl = "https://files.catbox.moe/y51vgu.jpg";
+            // Compact dashboard, same design family as menu/settings:
+            // one frame, status pills, short lines, no left-side emojis.
+            let infomsg = `╔═〘 🖥️ ${toBold("SYSTEM")} 〙═╗\n║\n`;
+            infomsg += infoRow("Bot", short(getBotName() || "PRINCE-MDX"));
+            infomsg += infoRow("Platform", short(plat));
+            infomsg += infoRow("Uptime", uptimeText);
+            infomsg += infoRow("RAM", ramText);
+            infomsg += infoRow("Version", short(dbData.VERSION));
+            infomsg += infoRow("CPU", ccp.speed ? `${ccp.speed} GHz` : "-");
+            infomsg += infoRow("Engine", short(cinfo));
+            infomsg += infoRow("Date", short(date));
+            infomsg += infoRow("Time", short(time));
+            infomsg += infoRow("Status", "Running");
+            infomsg += `║\n╚══════════════════╝\n`;
+            infomsg += `> ${config.FOOTER}`;
+
+            const imageUrl = config.LOGO && config.LOGO !== "none"
+                ? config.LOGO
+                : "https://files.catbox.moe/y51vgu.jpg";
     
             await conn.sendMessage(from, {
                 image: { url: imageUrl },
@@ -435,12 +454,12 @@ cmd({
 });
 
 cmd({
-    pattern: "menu",
+    pattern: "menu2",
     alias: ["panel", "cmds", "lits", "cmd"],
     react: "📑",
     desc: "Show all available commands in a categorized menu",
     category: "main",
-    use: "menu",
+    use: "menu2",
     filename: __filename
 }, async (conn, mek, m, { from, reply, prefix }) => {
     try {
@@ -462,7 +481,7 @@ cmd({
         ];
 
         const hostname = dbData.HOST_NAME;
-        const botTitle = toBold(botName || "PRINCE-MDX V5");
+        const botTitle = toBold(getBotName() || "PRINCE-MDX V5");
         const totalSeconds = Math.floor(process.uptime());
         const uptimeText = [
             Math.floor(totalSeconds / 86400) ? `${Math.floor(totalSeconds / 86400)}D` : "",
@@ -484,7 +503,7 @@ cmd({
         menuText += infoRow("Owner", short(config.OWNER_NAME));
         menuText += infoRow("Host", short(hostname));
         menuText += infoRow("Uptime", uptimeText);
-        menuText += infoRow("Prefix", config.PREFIX);
+        menuText += infoRow("Prefix", displayPrefix(config.PREFIX));
         menuText += infoRow("Commands", commandCount);
         menuText += infoRow("Version", short(dbData.VERSION));
         menuText += `║\n║ ${toBold("CATEGORIES")}\n`;
@@ -810,12 +829,12 @@ try {
 
 
 cmd({
-    pattern: "allmenu",
-    alias: ["allpanel", "allcmds", "alllits", "allcmd"],
+    pattern: "menu",
+    alias: ["allmenu", "allpanel", "allcmds", "alllits", "allcmd"],
     react: "📂",
     desc: "Show all commands grouped by category",
     category: "main",
-    use: `allmenu`,
+    use: `menu`,
     filename: __filename
 }, async (conn, mek, m, { from, prefix, reply }) => {
     try {
@@ -857,7 +876,7 @@ cmd({
         // command. Sent as text because an image caption truncates long
         // before 300+ commands.
         let listMsg = `╭━━━ 👑 ━━━╮\n`;
-        listMsg += `  ${toBold(botName || "PRINCE-MDX V5")}\n`;
+        listMsg += `  ${toBold(getBotName() || "PRINCE-MDX V5")}\n`;
         listMsg += `╰━━━ 👑 ━━━╯\n`;
         listMsg += `✦ ${toBold("Owner")}: ${short(config.OWNER_NAME)}\n`;
         listMsg += `✦ ${toBold("Host")}: ${short(dbData.HOST_NAME)}\n`;

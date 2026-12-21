@@ -151,7 +151,8 @@ const apilink = "https://darkyasiya-new-movie-api.vercel.app/";
 const apikey = '';
 const API_SITE = "https://ymd-apis.vercel.app";
 
-const botName = config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
+const getBotName = () =>
+    config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
 
 // ============================= F U N C T I O N S =============================
 function replaceYouTubeID(url) {
@@ -220,7 +221,7 @@ cmd({
 
         let info = (config.TIKTOK_DETAILS_MESSAGE && config.TIKTOK_DETAILS_MESSAGE !== "default")
             ? formatMessage(config.TIKTOK_DETAILS_MESSAGE, { title, duration: durationStr, author: authorName })
-            : `\`${botName || "PRINCE-MDX"} TIKTOK\`\n\n` +
+            : `\`${getBotName() || "PRINCE-MDX"} TIKTOK\`\n\n` +
 `┏━━━━━━━━━━━━━━━━┓
 ➠ Title   : ${title}
 ➠ Duration: ${durationStr}
@@ -299,7 +300,7 @@ cmd({
         await m.react("✅");
                         
                 } else if(type === "voice"){
-        await conn.sendMessage(from, { audio: { url }, mimetype: "audio/mpeg", ptt: true }, { quoted: mek });
+        await conn.sendMessage(from, { audio: { url }, mimetype: "audio/mpeg", ptt: false }, { quoted: mek }); // MP3 cannot be a WhatsApp voice note (needs OGG/Opus)
         await m.react("✅");
                         
             }  
@@ -327,12 +328,12 @@ cmd({
 //============================ SONG & VIDEO ============================
 
 cmd({
-    pattern: "play",
-    alias: ["ytmp3", "ytmp3dl", "mp3", "song"],
+    pattern: "play1",
+    alias: ["ytmp3", "ytmp3dl"],
     react: "🎵",
-    desc: "Download Ytmp3",
+    desc: "Download song (choose type)",
     category: "download",
-    use: "song < Text or YT URL >",
+    use: "play1 < Text or YT URL >",
     filename: __filename
 }, async (conn, m, mek, { from, q, reply, prefix, assistantRequest }) => {
     try {
@@ -344,7 +345,7 @@ cmd({
         const title = video.title || "YouTube";
 
         // Natural-language assistant requests should deliver the audio directly.
-        // The normal .play command remains interactive for human users.
+        // .play1 is the interactive menu version; .play sends directly.
         if (assistantRequest) {
             const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp3_dl");
             if (!directDownloader) throw new Error("The direct audio downloader is unavailable.");
@@ -362,7 +363,7 @@ cmd({
         const author = { name: video.author?.name || video.channel?.name || "Unknown" };
 
         let info = 
-`\`${botName || "PRINCE MDX"} SONG \`\n\n` +
+`\`${getBotName() || "PRINCE MDX"} SONG \`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓
 ➠ Title: ${title || "Unknown"}
 ➠ Duration: ${timestamp || "Unknown"}
@@ -464,9 +465,29 @@ cmd({
             await conn.sendMessage(from, {
                 audio: audioBuffer,
                 mimetype: "audio/mpeg",
-                ptt: true,
+                ptt: false, // MP3 cannot be a WhatsApp voice note (needs OGG/Opus)
                 fileName: `${sanitizedTitle}.mp3`
             }, { quoted: mek });
+            await m.react("✅");
+
+        } else if(type === "both"){
+            // .play: same buffer, audio first then document. No menu.
+            await conn.sendMessage(from, {
+                audio: audioBuffer,
+                mimetype: "audio/mpeg",
+                fileName: `${sanitizedTitle}.mp3`
+            }, { quoted: mek });
+            try {
+                await conn.sendMessage(from, {
+                    document: audioBuffer,
+                    fileName: `${sanitizedTitle}.mp3`,
+                    mimetype: "audio/mpeg",
+                    caption: `${sanitizedTitle}\n\n> ${config.FOOTER}`
+                }, { quoted: mek });
+            } catch (docError) {
+                console.log(docError);
+                await reply("⚠️ Audio sent, but the document copy failed.", "⚠️");
+            }
             await m.react("✅");
         }
 
@@ -480,12 +501,12 @@ cmd({
 });
 
 cmd({
-    pattern: "video",
-    alias: ["ytmp4", "ytmp4dl", "mp4"],
+    pattern: "video1",
+    alias: ["ytmp4", "ytmp4dl"],
     react: "🎥",
-    desc: "Download Ytmp4",
+    desc: "Download video (choose type)",
     category: "download",
-    use: "video < Text or YT URL >",
+    use: "video1 < Text or YT URL >",
     filename: __filename
 }, async (conn, m, mek, { from, q, reply, prefix, assistantRequest }) => {
     try {
@@ -498,7 +519,7 @@ cmd({
 
         // Natural-language assistant requests deliver the video directly
         // at the default quality. No quality/format menu, no extra messages.
-        // The normal .video command remains interactive for human users.
+        // .video1 is the interactive menu version; .video sends directly.
         if (assistantRequest) {
             const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp4_dl");
             if (!directDownloader) throw new Error("The direct video downloader is unavailable.");
@@ -516,7 +537,7 @@ cmd({
         const author = { name: video.author?.name || video.channel?.name || "Unknown" };
 
         let info = 
-`\`${botName || "PRINCE-MDX"} YTMP4\`\n\n` +
+`\`${getBotName() || "PRINCE-MDX"} YTMP4\`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓
 ➠ Title: ${title || "Unknown"}
 ➠ Duration: ${timestamp || "Unknown"}
@@ -572,7 +593,8 @@ cmd({
         const parts = q.trim().split(/\s+/);
         const url = parts[0];
         // Previously saved replies may include a quality token; the API chooses quality itself.
-        const type = parts.find((part) => ["video", "doc"].includes(part.toLowerCase()))?.toLowerCase() || "doc";
+        const type = parts.find((part) => ["video", "doc", "both"].includes(part.toLowerCase()))?.toLowerCase() || "doc";
+        const durationSec = parseInt(parts[parts.findIndex((part) => part.toLowerCase() === "both") + 1], 10) || 0;
         const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "video", 720);
 
         let videoBuffer;
@@ -602,6 +624,24 @@ cmd({
         await conn.sendMessage(from, { document: videoBuffer, fileName: `${apiTitle || 'YouTube Video'}.mp4`, mimetype: "video/mp4", caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` }, { quoted: mek });
         await m.react("✅");
             
+        } else if(type === "both"){
+            // .video: same buffer, video first then document. No menu.
+            // Very long/large videos: document only, avoid double huge upload.
+            const safeTitle = (apiTitle || 'YouTube Video').replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
+            if (durationSec > 1200 || videoBuffer.length > 64 * 1024 * 1024) {
+                await conn.sendMessage(from, { document: videoBuffer, fileName: `${safeTitle}.mp4`, mimetype: "video/mp4", caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+                await reply("📄 Sent as document only (large video). Use .video1 for options.", "📄");
+                await m.react("✅");
+            } else {
+                await conn.sendMessage(from, { video: videoBuffer, caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+                try {
+                    await conn.sendMessage(from, { document: videoBuffer, fileName: `${safeTitle}.mp4`, mimetype: "video/mp4", caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+                } catch (docError) {
+                    console.log(docError);
+                    await reply("⚠️ Video sent, but the document copy failed.", "⚠️");
+                }
+                await m.react("✅");
+            }
         }
         
     } catch (e) {
@@ -610,6 +650,70 @@ cmd({
         await reply(/turnstile/i.test(reason)
             ? "⛔ The media API is requiring Turnstile verification on this request. The bot cannot bypass that challenge; check the API's permitted bot/server access or ask the API operator to allow this deployment."
             : errorMg, "❌");
+    }
+});
+
+
+// Direct send: no menu, no info card. Audio/video + document from one download.
+function parseDurationSeconds(value) {
+    if (typeof value === "number") return value;
+    const text = String(value || "").trim();
+    if (/^\d+$/.test(text)) return parseInt(text, 10);
+    const parts = text.split(":").map((part) => parseInt(part, 10));
+    if (parts.some(Number.isNaN)) return 0;
+    return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+cmd({
+    pattern: "play",
+    alias: ["song", "mp3"],
+    react: "🎵",
+    desc: "Download song directly (audio + document)",
+    category: "download",
+    use: "play < Text or YT URL >",
+    filename: __filename
+}, async (conn, m, mek, { from, q, reply, assistantRequest }) => {
+    try {
+        if (!q) return await reply(ytMg, "❓");
+        const { video } = await searchYoutubeFromKeithApi(q.trim());
+        const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp3_dl");
+        if (!directDownloader) throw new Error("The direct audio downloader is unavailable.");
+        // Assistant requests stay single-type; humans get both types.
+        const type = assistantRequest ? "AUDIO" : "BOTH";
+        return await directDownloader.function(conn, m, mek, {
+            from,
+            q: `${video.url} ${type} ${video.title || "YouTube"}`,
+            reply
+        });
+    } catch (error) {
+        console.error(error);
+        await reply(errorMg, "❌");
+    }
+});
+
+cmd({
+    pattern: "video",
+    alias: ["mp4"],
+    react: "🎥",
+    desc: "Download video directly (video + document)",
+    category: "download",
+    use: "video < Text or YT URL >",
+    filename: __filename
+}, async (conn, m, mek, { from, q, reply, assistantRequest }) => {
+    try {
+        if (!q) return await reply(ytMg, "❓");
+        const { video } = await searchYoutubeFromKeithApi(q.trim());
+        const directDownloader = commands.find((candidate) => candidate.pattern === "ytmp4_dl");
+        if (!directDownloader) throw new Error("The direct video downloader is unavailable.");
+        const type = assistantRequest ? "VIDEO" : `BOTH ${parseDurationSeconds(video.duration)}`;
+        return await directDownloader.function(conn, m, mek, {
+            from,
+            q: `${video.url} ${type}`,
+            reply
+        });
+    } catch (error) {
+        console.error(error);
+        await reply(errorMg, "❌");
     }
 });
 
@@ -642,7 +746,7 @@ cmd({
         const { title, thumbnail, duration, uploader } = result;
 
         let info =
-            `\` ${botName || "PRINCE-𝖬𝖣X"} 𝖥𝖡 DOWNLO..\`\n\n` +
+            `\` ${getBotName() || "PRINCE-𝖬𝖣X"} 𝖥𝖡 DOWNLO..\`\n\n` +
             `┏━━━━━━━━━━━━━━━━━┓\n` +
             `┣ 🎵 *Title:* ${title || 'Facebook Video'}\n` +
             (uploader ? `┣ 👤 *By:* ${uploader}\n` : '') +
@@ -734,7 +838,7 @@ cmd({
         const response = await apkSearch(q);
         if(!response || response.length === 0) return await reply(notFoundMg, "📛");
         const numrep = [];
-        let info = `\`${botName || "PRINCE-𝖬𝖣X"} 𝖠𝖯𝖪 \`\n\n`;
+        let info = `\`${getBotName() || "PRINCE-𝖬𝖣X"} 𝖠𝖯𝖪 \`\n\n`;
         info += `📦 *Results for:* _${q}_\n\n`;
 
         const maxResults = Math.min(response.length, 15);
@@ -826,7 +930,7 @@ cmd({
             const { title, image, info, duration, files } = res.result;
             if (!files?.low && !files?.high) return await reply("❌ No download URLs found.");
 
-            let infoText = `\`${botName || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡\`\n\n` +
+            let infoText = `\`${getBotName() || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡\`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓\n` +
 `➠ Title: ${title || "Unknown"}\n` +
 `➠ Duration: ${duration || "N/A"}s\n` +
@@ -876,7 +980,7 @@ cmd({
 
             if (!results.length) return await reply(notFoundMg, "📛");
 
-            let info = `\`${botName || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡 𝖲𝖤𝖠𝖱𝖢𝖧\`\n\n`;
+            let info = `\`${getBotName() || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡 𝖲𝖤𝖠𝖱𝖢𝖧\`\n\n`;
             info += `🔍 Results for: *${q}*\n\n`;
             const numrep = [];
             results.forEach((r, i) => {
@@ -920,7 +1024,7 @@ cmd({
         const { title, image, info, duration, files } = res.result;
         if (!files?.low && !files?.high) return await reply("❌ No download URLs found.");
 
-        let infoText = `\`${botName || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡\`\n\n` +
+        let infoText = `\`${getBotName() || "PRINCE-MDX"} 𝖯𝖮𝖱𝖭𝖧𝖴𝖡\`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓\n` +
 `➠ Title: ${title || "Unknown"}\n` +
 `➠ Duration: ${duration || "N/A"}s\n` +
@@ -1024,7 +1128,7 @@ cmd({
             const { title, thumbnail, download_url, views, votes, likes, dislikes, size } = res.result;
             if (!download_url) return await reply("❌ No download URL found.");
 
-            let infoText = `\`${botName || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮\`\n\n` +
+            let infoText = `\`${getBotName() || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮\`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓\n` +
 `➠ Title: ${title || "Unknown"}\n` +
 `➠ Views: ${views || "N/A"}\n` +
@@ -1052,7 +1156,7 @@ cmd({
             if (!results?.length) return await reply(notFoundMg, "📛");
 
             const limited = results.slice(0, 10);
-            let info = `\`${botName || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮 𝖲𝖤𝖠𝖱𝖢𝖧\`\n\n`;
+            let info = `\`${getBotName() || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮 𝖲𝖤𝖠𝖱𝖢𝖧\`\n\n`;
             info += `🔍 Results for: *${q}*\n\n`;
             const numrep = [];
             limited.forEach((r, i) => {
@@ -1096,7 +1200,7 @@ cmd({
         const { title, thumbnail, download_url, views, votes, likes, dislikes, size } = res.result;
         if (!download_url) return await reply("❌ No download URL found.");
 
-        let infoText = `\`${botName || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮\`\n\n` +
+        let infoText = `\`${getBotName() || "PRINCE-MDX"} 𝖷𝖵𝖨𝖣𝖤𝖮\`\n\n` +
 `┏━━━━━━━━━━━━━━━━━┓\n` +
 `➠ Title: ${title || "Unknown"}\n` +
 `➠ Views: ${views || "N/A"}\n` +
@@ -1186,7 +1290,7 @@ cmd({
 
         const numrep = [];
 
-        let info = ` *${botName || "PRINCE-MDX"} 𝖠𝖫𝖫 𝖨𝖭 𝖮𝖭𝖤 𝖣𝖮𝖶𝖭𝖫𝖮𝖠𝖣𝖤𝖱*\n\n📹 *Title:* ${data.title || "Unknown"}\n *Available Formats:*\n\n`;
+        let info = ` *${getBotName() || "PRINCE-MDX"} 𝖠𝖫𝖫 𝖨𝖭 𝖮𝖭𝖤 𝖣𝖮𝖶𝖭𝖫𝖮𝖠𝖣𝖤𝖱*\n\n📹 *Title:* ${data.title || "Unknown"}\n *Available Formats:*\n\n`;
 
         for (let v = 0; v < formats.length; v++) {
             info += `🎞️ *${formatNumber(v + 1)}.* ${formats[v].label} - \`${formats[v].ext}\`\n`;
@@ -1275,7 +1379,7 @@ cmd({
         if(data?.length === 0) return await reply(notFoundMg, "📛");
         const numrep = [];
       
-       let info = `\`⚡ ${botName || "PRINCE-MDX"} 𝖦𝖨𝖭𝖨𝖲𝖨𝖲𝖨𝖫𝖠\`\n`
+       let info = `\`⚡ ${getBotName() || "PRINCE-MDX"} 𝖦𝖨𝖭𝖨𝖲𝖨𝖲𝖨𝖫𝖠\`\n`
        
         
     } catch (e) {
@@ -1351,7 +1455,7 @@ cmd({
         if(!response?.video_hd && !response?.video_sd) return await reply(twFailMg, "❌");
         const { video_sd, video_hd, thumb, audio, desc } = response;
         
-       let info = `\`${botName || "PRINCE-MDX"} 𝖳𝖶𝖨𝖳𝖳𝖤𝖱\`\n\n` +
+       let info = `\`${getBotName() || "PRINCE-MDX"} 𝖳𝖶𝖨𝖳𝖳𝖤𝖱\`\n\n` +
            `┏━━━━━━━━━━━━━━━━━━━┓\n` +
            `┣  *Desc:* ${desc}\n` +
            `┗━━━━━━━━━━━━━━━━━━━┛\n` 
@@ -2074,7 +2178,7 @@ cmd({
 }, async (conn, m, mek, { from, q, reply, prefix }) => {
     try {
 
-        let info = `\`📃 ${botName || "PRINCE-MDX"} 𝖯𝖠𝖲𝖳 𝖯𝖠𝖯𝖤𝖱📃\`\n\n`
+        let info = `\`📃 ${getBotName() || "PRINCE-MDX"} 𝖯𝖠𝖲𝖳 𝖯𝖠𝖯𝖤𝖱📃\`\n\n`
             
 
     } catch (error) {
@@ -2111,7 +2215,7 @@ cmd({
 
                 if(data.data.length > 0){
 
-        let info = `\`📃 ${botName || "PRINCE-MDX"} 𝖯𝖠𝖲𝖳 𝖯𝖠𝖯𝖤𝖱📃\`\n\n`;
+        let info = `\`📃 ${getBotName() || "PRINCE-MDX"} 𝖯𝖠𝖲𝖳 𝖯𝖠𝖯𝖤𝖱📃\`\n\n`;
                 let info2 = "";
                 let numrep = [];
 

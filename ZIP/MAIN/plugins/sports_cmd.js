@@ -2,6 +2,8 @@
 const { cmd } = require("../command");
 const config = require("../config");
 const { fetchJson } = require("../lib/functions");
+const axios = require("axios");
+const { PRINCE_API_KEY } = require("../lib/prince-api");
 const { getKeithApiBase } = require("../lib/keithApiBase");
 
 const { toBold, toSmallCaps } = require("../lib/fonts");
@@ -69,6 +71,62 @@ function getMatchStatusText(status) {
         Pen: "Penalties",
     };
     return statusMap[status] || status;
+}
+
+
+// ============================= PRINCE FOOTBALL (direct, no menu) =============================
+const LEAGUE_ALIASES = {
+    epl: "epl", premier: "epl", premierleague: "epl", england: "epl",
+    laliga: "laliga", spain: "laliga",
+    ucl: "ucl", champions: "ucl", championsleague: "ucl",
+    bundesliga: "bundesliga", germany: "bundesliga",
+    seriea: "seriea", italy: "seriea",
+    ligue1: "ligue1", france: "ligue1",
+};
+function normalizeLeague(q) {
+    const key = String(q || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!key) return null;
+    return LEAGUE_ALIASES[key] || key;
+}
+async function princeFootball(path, params = {}) {
+    const { data } = await axios.get(`https://api.princetechn.com/api/tools/football/${path}`, {
+        params: { apikey: PRINCE_API_KEY, ...params },
+        timeout: 30000,
+    });
+    if (!data?.success) throw new Error(data?.error || "Prince API returned no result");
+    return data.result;
+}
+function isLiveMatch(mt) {
+    return mt.minute != null || /live|half|1st|2nd/i.test(String(mt.status || ""));
+}
+function formatLivescore(result, league) {
+    const matches = [...(result?.matches || [])].sort((a, b) =>
+        (isLiveMatch(b) - isLiveMatch(a)) || String(a.time || "").localeCompare(String(b.time || "")));
+    const shown = matches.slice(0, 15);
+    let text = `⚽ *${league ? league.toUpperCase() : "FOOTBALL"}* · ${result?.date || ""}${result?.live ? ` · 🔴 ${result.live} live` : ""}`;
+    for (const mt of shown) {
+        if (isLiveMatch(mt) || /finished|full/i.test(String(mt.status || ""))) {
+            text += `\n${isLiveMatch(mt) ? "🔴" : "✅"} ${mt.homeTeam} *${mt.homeScore ?? 0}-${mt.awayScore ?? 0}* ${mt.awayTeam}${mt.minute != null ? ` · ${mt.minute}'` : ""}`;
+        } else {
+            text += `\n🕐 ${mt.time || ""} ${mt.homeTeam} vs ${mt.awayTeam}`;
+        }
+        if (!league && mt.league) text += `\n   _${mt.league}_`;
+    }
+    if (matches.length > shown.length) text += `\n_…and ${matches.length - shown.length} more. Try .livescore epl_`;
+    return text + `\n\n> ${config.FOOTER}`;
+}
+function formatFixtures(result, hint) {
+    const fixtures = (result?.fixtures || []).slice(0, 12);
+    let text = `📅 *${result?.league || "Fixtures"}*`;
+    for (const f of fixtures) {
+        const d = new Date(f.kickoff);
+        const when = isNaN(d) ? String(f.kickoff || "") :
+            d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+        const score = f.home_score != null ? ` *${f.home_score}-${f.away_score}* ` : " vs ";
+        text += `\n🕐 ${when} · ${f.home}${score}${f.away}`;
+    }
+    if (hint) text += `\n_${hint}_`;
+    return text + `\n\n> ${config.FOOTER}`;
 }
 
 // ============================= SUREBET =============================
@@ -158,50 +216,32 @@ cmd(
 );
 
 // ============================= LIVESCORE =============================
+// Direct Prince API scores, no menu: .livescore [epl|laliga|ucl|...]
 cmd(
     {
         pattern: "livescore",
         react: "⚽",
-        alias: ["live", "score", "livematch"],
-        desc: "Get live, finished, or upcoming football matches",
+        alias: ["live", "score", "livematch", "football"],
+        desc: "Today's football scores, live first (optional league)",
         category: "sports",
-        use: "livescore",
+        use: "livescore [epl]",
         filename: __filename,
     },
-    async (conn, mek, m, { from, prefix, reply }) => {
+    async (conn, mek, m, { from, q, reply }) => {
         try {
-            let info = `╭━━━━━━━━━━━╮
-│ ⚽ ${toBold("LIVE SCORES")}
-├━━━━━━━━━━━┤
-│ ${numreplyMg || "Reply with number"}
-├━━━━━━━━━━━┤
-│ 1. 🔴 Live Matches
-│ 2. ✅ Finished Matches
-│ 3. ⏰ Upcoming Matches
-╰━━━━━━━━━━━╯`;
-
-            const numrep = [];
-            numrep.push(`${prefix}livescoreget live`);
-            numrep.push(`${prefix}livescoreget finished`);
-            numrep.push(`${prefix}livescoreget upcoming`);
-
-            const sentMsg = await conn.sendMessage(
-                from,
-                {
-                    image: { url: SPORTS_IMAGE },
-                    caption: info,
-                },
-                { quoted: mek },
-            );
-
-            await storenumrepdata({
-                key: sentMsg.key,
-                numrep,
-                method: "nondecimal",
-            });
+            const league = normalizeLeague(q);
+            await m.react("⏳");
+            const result = await princeFootball("livescore", league ? { league } : {});
+            if (!result?.matches?.length) {
+                await m.react("❌");
+                return reply(`⚽ No ${league ? league.toUpperCase() + " " : ""}matches today.\nLeagues: epl, laliga, ucl, bundesliga, seriea, ligue1`);
+            }
+            await m.react("✅");
+            return reply(formatLivescore(result, league));
         } catch (err) {
-            console.error("Livescore error:", err);
-            reply("❌ Error loading livescore menu.");
+            console.error("livescore error:", err.message);
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ Scores failed: ${err.response?.data?.error || err.message}`);
         }
     },
 );
@@ -645,48 +685,32 @@ cmd(
 );
 
 // ============================= FIXTURES =============================
+// Direct Prince API fixtures, no menu: .fixtures [epl|laliga|ucl|...]
 cmd(
     {
         pattern: "fixtures",
         react: "📅",
         alias: ["upcomingmatches", "upcoming", "nextgames", "schedule"],
-        desc: "View upcoming matches across major leagues",
+        desc: "Upcoming fixtures for a league (default epl)",
         category: "sports",
-        use: "fixtures",
+        use: "fixtures [laliga]",
         filename: __filename,
     },
-    async (conn, mek, m, { from, prefix, reply }) => {
+    async (conn, mek, m, { from, q, reply }) => {
         try {
-            let info = `╭━━━━━━━━━━━╮
-│ 📅 ${toBold("FIXTURES")}
-├━━━━━━━━━━━┤
-│ ${numreplyMg || "Reply with number"}
-├━━━━━━━━━━━┤\n`;
-
-            const numrep = [];
-            Object.entries(LEAGUE_CONFIG).forEach(([num, cfg]) => {
-                info += `│ ${num}. ${cfg.emoji} ${cfg.name}\n`;
-                numrep.push(`${prefix}fixturesget ${cfg.code}`);
-            });
-            info += `╰━━━━━━━━━━━╯`;
-
-            const sentMsg = await conn.sendMessage(
-                from,
-                {
-                    image: { url: SPORTS_IMAGE },
-                    caption: info,
-                },
-                { quoted: mek },
-            );
-
-            await storenumrepdata({
-                key: sentMsg.key,
-                numrep,
-                method: "nondecimal",
-            });
+            const league = normalizeLeague(q) || "epl";
+            await m.react("⏳");
+            const result = await princeFootball("fixtures", { league });
+            if (!result?.fixtures?.length) {
+                await m.react("❌");
+                return reply(`📅 No fixtures for "${league}".\nLeagues: epl, laliga, ucl, bundesliga, seriea, ligue1`);
+            }
+            await m.react("✅");
+            return reply(formatFixtures(result, q ? null : "Other leagues: .fixtures laliga / ucl / bundesliga / seriea / ligue1"));
         } catch (err) {
-            console.error("Fixtures error:", err);
-            reply("❌ Error loading fixtures menu.");
+            console.error("fixtures error:", err.message);
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ Fixtures failed: ${err.response?.data?.error || err.message}`);
         }
     },
 );
@@ -927,3 +951,5 @@ ${config.FOOTER}`;
         }
     },
 );
+
+module.exports = { normalizeLeague, formatLivescore, formatFixtures };

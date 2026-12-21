@@ -43,7 +43,8 @@ const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, f
 
 const { TempMail } = require("tempmail.lol");
 const tempmail = new TempMail();
-const botName = config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
+const getBotName = () =>
+    config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
 // ============================= L A N G U A G E =============================
 var allLangs = require("../lib/language.json");
 var LANG = config.LANG === 'EN' ? 'EN' 
@@ -952,15 +953,16 @@ cmd({
         }
 
         if (!/^[1-4]$/.test(scale)) {
-            return reply("❌ Scale must be a number from 1 to 4.", "⚠️");
+            return reply("❌ Scale must be 2 or 4.", "⚠️");
         }
+        const effectiveScale = Number(scale) >= 3 ? "4" : "2";
 
         await m.react("⏳");
 
-        const response = await axios.get("https://api.princetechn.com/api/tools/upscale", {
+        const response = await axios.get("https://api.princetechn.com/api/tools/image/enhance", {
             params: {
-                apikey: PRINCE_API_KEY,
-                scale,
+                apikey: "prince",
+                scale: effectiveScale,
                 url: imageUrl
             },
             timeout: 120000
@@ -975,7 +977,7 @@ cmd({
         await m.react("✅");
         return conn.sendMessage(from, {
             image: { url: outputUrl },
-            caption: `✅ HD image enhanced successfully\n🔍 Scale: ${data.result.scale || scale}x\n📐 Output: ${data.result.output?.width || "?"}×${data.result.output?.height || "?"}`
+            caption: `✅ HD image enhanced successfully\n🔍 Scale: ${effectiveScale}x\n📐 Output: ${data.result.width || data.result.output?.width || "?"}×${data.result.height || data.result.output?.height || "?"}`
         }, { quoted: mek });
     } catch (error) {
         console.error("hd command error:", error.message);
@@ -1035,7 +1037,7 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
             const packName  = q ? q.replace("--crop", "").trim() : pushname;
             const stickerOpts = {
                 pack: packName,
-                author: `${botName || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"} `,
+                author: `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"} `,
                 type: cropOption,
                 categories: ["🤩", "🎉"],
                 quality: 50,
@@ -1142,7 +1144,7 @@ cmd({
 
                 const sticker = new Sticker(Buffer.from(bufRes.data), {
                     pack: packName,
-                    author: `${botName || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`,
+                    author: `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`,
                     type: StickerTypes.FULL,
                     quality: 60,
                     background: "transparent"
@@ -1189,7 +1191,7 @@ cmd({
 
         const sticker = new Sticker(Buffer.from(imageRes.data), {
             pack: pushname || "EmojiMix",
-            author: `${botName || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`,
+            author: `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`,
             type: StickerTypes.FULL,
             categories: ["✨", "🔥"],
             quality: 70,
@@ -1208,75 +1210,135 @@ cmd({
 
 cmd({
     pattern: "transcribe",
-    alias: ["stt", "speech2text", "voicetotext"],
+    alias: ["stt", "speech2text", "voicetotext", "whisper"],
     react: "🎙️",
-    desc: "Transcribe a voice/audio message to text",
+    desc: "Transcribe a voice/audio/video message to text",
     category: "tools",
-    use: "transcribe <reply to audio/voice>",
+    use: "transcribe [lang] <reply to voice/audio/video>",
     filename: __filename
-}, async (conn, mek, m, { from, reply }) => {
+}, async (conn, mek, m, { from, q, quoted: quotedArg, reply }) => {
     try {
-        const quoted = m.quoted;
-        if (!quoted) return reply("📌 Reply to a voice or audio message.");
+        const quoted = m.quoted?.download ? m.quoted : quotedArg;
+        if (!quoted?.download) {
+            return reply("📌 Reply to a voice, audio or video message with .transcribe\nOptional language: .transcribe fr");
+        }
 
-        const type = quoted.type || '';
+        // Optional language code argument, e.g. .transcribe fr (default: auto-detect)
+        const langArg = String(q || "").trim().split(/\s+/)[0] || "";
+        let langCode = "";
+        if (langArg) {
+            if (!/^[a-z]{2,3}(-[a-z]{2})?$/i.test(langArg)) {
+                return reply("❌ Language must be a code like fr, en or es.\nExample: .transcribe fr");
+            }
+            langCode = langArg.toLowerCase();
+        }
+
+        const type = quoted.type || quoted.mtype || "";
+        const mime = quoted.msg?.mimetype || quoted.mimetype || "";
         const isAudio =
-            type === 'audioMessage' ||
-            type === 'ptpMessage' ||
-            quoted?.msg?.mimetype?.includes('audio') ||
-            quoted?.mimetype?.includes('audio');
+            type === "audioMessage" ||
+            type === "ptpMessage" ||
+            mime.startsWith("audio/");
+        const isVideo = type === "videoMessage" || mime.startsWith("video/");
+        if (!isAudio && !isVideo) {
+            return reply("❌ Please reply to a voice, audio or video message.");
+        }
 
-        if (!isAudio) return reply("❌ Please reply to a voice or audio message.");
+        const MAX_BYTES = 25 * 1024 * 1024;
+        const MAX_SECONDS = 600;
+        const seconds = Number(quoted.msg?.seconds || quoted.seconds || 0);
+        if (seconds > MAX_SECONDS) {
+            return reply("❌ Too long to transcribe (max 10 minutes).");
+        }
+        const declaredSize = Number(quoted.msg?.fileLength || quoted.fileLength || 0);
+        if (declaredSize > MAX_BYTES) {
+            return reply("❌ File too large to transcribe (max 25MB).");
+        }
 
+        await m.react("⏳");
         const buf = await quoted.download();
-        if (!buf) return reply("❌ Failed to download the audio.");
+        if (!buf?.length) {
+            try { await m.react("❌"); } catch (_) {}
+            return reply("❌ Failed to download the media.");
+        }
+        if (buf.length > MAX_BYTES) {
+            try { await m.react("❌"); } catch (_) {}
+            return reply("❌ File too large to transcribe (max 25MB).");
+        }
 
-        // Convert to MP3 so the transcribe API always gets a supported format
-        const mp3Buf = await new Promise((resolve) => {
-            const proc = spawn(ffmpegBin, [
-                '-i', 'pipe:0',
-                '-f', 'mp3',
-                '-acodec', 'libmp3lame',
-                '-ar', '16000',
-                '-ac', '1',
-                '-ab', '64k',
-                'pipe:1',
-            ]);
-            const chunks = [];
-            proc.stdout.on('data', c => chunks.push(c));
-            proc.stderr.on('data', () => {});
-            proc.stdout.on('end', () => resolve(chunks.length ? Buffer.concat(chunks) : null));
-            proc.on('error', () => resolve(null));
-            proc.stdin.write(buf);
-            proc.stdin.end();
-        });
+        const extByMime = {
+            "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp3": "mp3",
+            "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/wav": "wav",
+            "audio/x-wav": "wav", "audio/webm": "webm", "audio/flac": "flac",
+            "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
+            "video/x-matroska": "mkv",
+        };
+        const baseMime = mime.split(";")[0].trim().toLowerCase();
+        const ext = extByMime[baseMime] || (isVideo ? "mp4" : "ogg");
+        const filename = `${isVideo ? "video" : "audio"}.${ext}`;
+        const contentType = baseMime || (isVideo ? "video/mp4" : "audio/ogg");
 
-        const uploadBuf = mp3Buf || buf;
-        const { uploadToCatbox } = require('../lib/functions');
-        const hostedUrl = await uploadToCatbox(uploadBuf, 'audio.mp3');
-        if (!hostedUrl) return reply("❌ All upload services failed. Please try again later.");
+        // POST the media directly to our own Prince API (no third-party upload)
+        let body;
+        const headers = {};
+        if (typeof FormData !== "undefined" && typeof Blob !== "undefined") {
+            body = new FormData();
+            body.append("audio", new Blob([buf], { type: contentType }), filename);
+            if (langCode) body.append("lang", langCode);
+        } else {
+            const FormDataPkg = require("form-data");
+            body = new FormDataPkg();
+            body.append("audio", buf, { filename, contentType });
+            if (langCode) body.append("lang", langCode);
+            Object.assign(headers, body.getHeaders());
+        }
 
-        const apiUrl = `https://apiskeith.top/ai/transcribe?q=${encodeURIComponent(hostedUrl)}`;
-        const { data } = await axios.get(apiUrl, { timeout: 90000 });
-
-        const text = data?.result?.text?.trim();
-        const lang = data?.result?.language || 'Unknown';
-        const dur  = data?.result?.duration ? Number(data.result.duration).toFixed(1) : '?';
-
-        if (!text) return reply("❌ Could not transcribe the audio. The audio may be too short, silent, or in an unsupported language.");
-
-        await reply(
-`🎙️ *Transcription*
-━━━━━━━━━━━━━━━
-${text}
-━━━━━━━━━━━━━━━
-🌐 Language: ${lang}
-⏱️ Duration: ${dur}s`
+        const params = { apikey: PRINCE_API_KEY };
+        if (langCode) params.lang = langCode;
+        const { data } = await axios.post(
+            "https://api.princetechn.com/api/ai/transcribe",
+            body,
+            { params, headers, timeout: 180000, maxBodyLength: Infinity, maxContentLength: Infinity }
         );
 
+        const result = data?.result || {};
+        const text = String(result.text || "").trim();
+        if (data?.success === false || !text) {
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ ${data?.error || data?.message || "Could not transcribe. The audio may be too short, silent, or in an unsupported language."}`);
+        }
+
+        const detectedLang = result.language || langCode || "";
+        const dur = Number(result.duration || seconds || 0);
+        const footerParts = [];
+        if (detectedLang) footerParts.push(`🌐 ${detectedLang}`);
+        if (dur > 0) footerParts.push(`⏱️ ${dur.toFixed(1)}s`);
+        const footer = footerParts.length ? `\n━━━━━━━━━━━━━━━\n${footerParts.join(" • ")}` : "";
+
+        // Split long transcriptions into <=3500-char messages on word boundaries
+        const chunks = [];
+        let rest = text;
+        while (rest.length > 3500) {
+            let cut = rest.lastIndexOf("\n", 3500);
+            if (cut < 2000) cut = rest.lastIndexOf(" ", 3500);
+            if (cut < 2000) cut = 3500;
+            chunks.push(rest.slice(0, cut).trim());
+            rest = rest.slice(cut).trim();
+        }
+        chunks.push(rest);
+
+        for (let i = 0; i < chunks.length; i++) {
+            const header = i === 0 ? "🎙️ *Transcription*\n━━━━━━━━━━━━━━━\n" : "";
+            const tail = i === chunks.length - 1 ? footer : "";
+            await conn.sendMessage(from, { text: `${header}${chunks[i]}${tail}` }, { quoted: mek });
+        }
+        await m.react("✅");
     } catch (e) {
-        console.log("Transcribe Error:", e.message || e);
-        reply("⚠️ An error occurred while transcribing.");
+        console.log("Transcribe Error:", e.response?.data?.error || e.response?.data?.message || e.message || e);
+        try { await m.react("❌"); } catch (_) {}
+        if (e.code === "ECONNABORTED") return reply("❌ Transcription timed out. Try a shorter audio.");
+        const apiMsg = e.response?.data?.error || e.response?.data?.message;
+        return reply(`❌ ${apiMsg || "An error occurred while transcribing. Try again later."}`);
     }
 });
 

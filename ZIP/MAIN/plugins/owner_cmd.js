@@ -20,8 +20,7 @@ const {getBuffer,
     tr,
     getMyGroupDetails,
     formatMessage,
-    platformAwareRestart,
-    uploadToCatbox} = require("../lib/functions");
+    platformAwareRestart} = require("../lib/functions");
 const { image2url } = require('@dark-yasiya/imgbb.js');
 const fileType = require('file-type');
 
@@ -50,6 +49,7 @@ const auto_rep = new GitHubDB(
 const tableName = dbData.tableName;
 const key = dbData.key;
 const { storenumrepdata } = require("../lib/numreply-db");
+const { validatePrefix, normalizePrefix, displayPrefix } = require("../lib/prefix");
 
 const VV_MEDIA_TYPES = {
     imageMessage: "image",
@@ -236,7 +236,7 @@ function formatNumber(num) {
     return String(num).padStart(2, "0");
 }
 
-const botName =
+const getBotName = () =>
     config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : null;
 
 // ============================= F U N C T I O N S =============================
@@ -661,294 +661,6 @@ cmd(
 
 cmd(
     {
-        pattern: "apply",
-        react: "🗃",
-        alias: ["set"],
-        desc: "Apply a setting or tag a message (text/audio/video/image)",
-        category: "owner",
-        use: "apply < Reply to text/media >",
-        filename: __filename,
-    },
-    async (conn, mek, m, { from, reply, isOwners, prefix, q, sender }) => {
-        try {
-            if (!isOwners) return await reply(ownerMg);
-
-            const quoted = m?.quoted;
-            if (!quoted) {
-                const msg = await conn.sendMessage(from, {
-                        text: `*${await tr("Please reply to a message (text/sticker/audio/video/image) ❌", lang)}*`,
-                    },
-                    { quoted: mek },
-                );
-                await conn.sendMessage(from, {
-                    react: { text: "❓", key: msg.key },
-                });
-                return;
-            }
-
-            const mtype =
-                quoted.mtype ||
-                quoted.type ||
-                Object.keys(quoted.message || {})[0] ||
-                "";
-            let text =
-                quoted.text || quoted.conversation || quoted.caption || "";
-
-            const isSticker = mtype.includes("sticker");
-            const isAudio =
-                mtype.includes("audio") || quoted.mimetype?.includes("audio");
-            const isVideo =
-                mtype.includes("video") || quoted.mimetype?.includes("video");
-            const isImage =
-                mtype.includes("image") || quoted.mimetype?.includes("image");
-            const isMedia = isAudio || isVideo || isImage || isSticker;
-
-            if (!text && !isMedia) {
-                const msg = await conn.sendMessage(from, {
-                        text: `*${await tr("Please reply to a text or media message ❌", lang)}*\n\n_Supported: Text, Sticker, Image, Video, Audio_`,
-                    },
-                    { quoted: mek },
-                );
-                await conn.sendMessage(from, {
-                    react: { text: "❓", key: msg.key },
-                });
-                return;
-            }
-
-            // For media, upload to catbox and use URL as text
-            if (isMedia) {
-                try {
-                    const buffer = await quoted.download();
-                    const ext = isAudio
-                        ? "mp3"
-                        : isVideo
-                          ? "mp4"
-                          : isSticker
-                            ? "webp"
-                            : "jpg";
-                    //  await reply("⏳ Uploading media to catbox...");
-                    const mediaUrl = await uploadToCatbox(
-                        buffer,
-                        `file.${ext}`,
-                    );
-                    if (!mediaUrl) {
-                        await reply("❌ Failed to upload media to catbox.");
-                        return;
-                    }
-                    // Use URL as text for all options
-                    text = mediaUrl;
-                } catch (e) {
-                    console.log("Upload error:", e.message);
-                    await reply("❌ Error uploading media: " + e.message);
-                    return;
-                }
-            }
-
-            let info = `\`${toBold(botName || "PRINCE-MDX")} DB\`\n`;
-            const mediaTypeLabel = isAudio
-                ? "Audio"
-                : isVideo
-                  ? "Video"
-                  : isSticker
-                    ? "Sticker"
-                    : isImage
-                      ? "Image"
-                      : "Text";
-            // info += `\n📎 ${mediaTypeLabel} detected\n`;
-            // info += `\n_Select where to apply:_`;
-
-            let numrep = [];
-
-            // Show all options - all use the same text/URL value
-            numrep = [
-                `${prefix}setenv PREFIX ${text}`,
-                `${prefix}setenv OWNER_NUMBER ${text}`,
-                `${prefix}setenv OWNER_NAME ${text}`,
-                `${prefix}setenv OWNER_REACT_EMOJI ${text}`,
-                `${prefix}setenv ANTI_DELETE_SEND ${text}`,
-                `${prefix}setenv ANTI_BAD_VALUE ${text}`,
-                `${prefix}setenv ANTI_LINK_VALUE ${text}`,
-                `${prefix}setenv ANTI_MENTION_MESSAGE ${text}`,
-                `${prefix}setenv SEEDR_EMAIL ${text}`,
-                `${prefix}setenv SEEDR_PASSWORD ${text}`,
-                `${prefix}setenv TIME_ZONE ${text}`,
-                `${prefix}setenv AUTOSEND_TVSERIES_JID ${text}`,
-                `${prefix}setenv CINESUBZ_API_KEY ${text}`,
-            ];
-
-            const labels = [
-                "PREFIX",
-                "OWNER_NUMBER",
-                "OWNER_NAME",
-                "OWNER_REACT_EMOJI",
-                "ANTI_DELETE_SEND",
-                "ANTI_BAD_VALUE",
-                "ANTI_LINK_VALUE",
-                "ANTI_MENTION_MESSAGE",
-                "SEEDR_EMAIL",
-                "SEEDR_PASSWORD",
-                "TIME_ZONE",
-                "AUTOSEND_TVSERIES_JID",
-                "CINESUBZ_API_KEY",
-            ];
-
-            info += `\n📎 ${mediaTypeLabel} detected\n`;
-            info += `\n_Select where to apply:_\n\n`;
-            labels.forEach((label, i) => {
-                info += `${formatNumber(i + 1)}. ${label}\n`;
-            });
-            info += `\n> ${config.FOOTER}`;
-
-            const sentMsg = await conn.sendMessage(from, { image: { url: config.LOGO }, caption: info },
-                { quoted: mek },
-            );
-            await storenumrepdata({
-                key: sentMsg.key,
-                numrep,
-                method: "nondecimal",
-            });
-
-        } catch (e) {
-            console.log(e);
-            await reply(errorMg, "❌");
-        }
-    },
-);
-
-cmd(
-    {
-        pattern: "customize",
-        react: "🗃",
-        alias: ["cus"],
-        desc: "Customize bot settings (reply to text to set, or use alone to disable/reset)",
-        category: "owner",
-        use: "customize [Reply to text] | customize (no reply = disable menu)",
-        filename: __filename,
-    },
-    async (conn, mek, m, { from, reply, isOwners, prefix }) => {
-        try {
-            if (!isOwners) return await reply(ownerMg);
-
-            const bot_title = botName || "PRINCE-MDX";
-
-            // Extract quoted text from various message types
-            const quoted = m?.quoted;
-            const text = quoted
-                ? (quoted.conversation || quoted.text || quoted.caption ||
-                   quoted.msg?.conversation || quoted.msg?.extendedTextMessage?.text ||
-                   quoted.extendedTextMessage?.text || null)
-                : null;
-
-            // ─── DISABLE / RESET MODE (no reply) ─────────────────────────
-            if (!text) {
-                // Each entry: [label, key, resetValue]
-                const resetItems = [
-                    ["BOT_NAME",                 "BOT_NAME",                 "default"],
-                    ["MENU_MESSAGE",              "MENU_MESSAGE",             "default"],
-                    ["SYSTEM_MESSAGE",            "SYSTEM_MESSAGE",           "default"],
-                    ["ALIVE_MESSAGE",             "ALIVE_MESSAGE",            "default"],
-                    ["LOGO",                      "LOGO",                     "none"],
-                    ["FOOTER",                    "FOOTER",                   "none"],
-                    ["CAPTION",                   "CAPTION",                  "none"],
-                    ["FILE_NAME",                 "FILE_NAME",                "none"],
-                    ["MOVIE_DETAILS_CARD",         "MOVIE_DETAILS_CARD",       "default"],
-                    ["EPISODE_DETAILS_CARD",       "EPISODE_DETAILS_CARD",     "default"],
-                    ["TIKTOK_DETAILS_MESSAGE",     "TIKTOK_DETAILS_MESSAGE",   "default"],
-                    ["FB_DETAILS_MESSAGE",         "FB_DETAILS_MESSAGE",       "default"],
-                    ["SONG_DETAILS_MESSAGE",       "SONG_DETAILS_MESSAGE",     "default"],
-                    ["VIDEO_DETAILS_MESSAGE",      "VIDEO_DETAILS_MESSAGE",    "default"],
-                    ["TWITTER_DETAILS_MESSAGE",    "TWITTER_DETAILS_MESSAGE",  "default"],
-                    ["PORNHUB_DETAILS_MESSAGE",    "PORNHUB_DETAILS_MESSAGE",  "default"],
-                    ["XVIDEO_DETAILS_MESSAGE",     "XVIDEO_DETAILS_MESSAGE",   "default"],
-                    ["OMDB_DETAILS_CARD",          "OMDB_DETAILS_CARD",        "default"],
-                    ["TMDB_DETAILS_CARD",          "TMDB_DETAILS_CARD",        "default"],
-                ];
-
-                const numrep = resetItems.map(
-                    ([, key, val]) => `${prefix}setenv ${key} ${val}`,
-                );
-
-                let info = `╔══〘 *${bot_title}* 〙══╗\n`;
-                info += `➠ Mode   : 🔴 Disable / Reset\n`;
-                info += `➠ Options: ${numrep.length}\n`;
-                info += `╚══════════════════╝\n\n`;
-                info += `╭━━━━❮ *RESET OPTIONS* ❯━⊷\n`;
-                info += resetItems
-                    .map(
-                        ([label,, val], i) =>
-                            `┃➠ ${(i + 1).toString().padStart(2, "0")}. ${toSmallCaps(label)} → ${val}`,
-                    )
-                    .join("\n");
-                info += `\n╰━━━━━━━━━━━━━━━━━⊷\n`;
-                info += `> _Reply with a number to reset that setting_\n${config.FOOTER}`;
-
-                const sentMsg = await conn.sendMessage(
-                    from,
-                    { image: { url: config.LOGO }, caption: info },
-                    { quoted: mek },
-                );
-                await conn.sendMessage(from, { react: { text: "🔴", key: sentMsg.key } });
-                await storenumrepdata({ key: sentMsg.key, numrep, method: "nondecimal" });
-                return;
-            }
-
-            // ─── SET MODE (reply to text) ─────────────────────────────────
-            const setItems = [
-                "BOT_NAME",
-                "MENU_MESSAGE",
-                "SYSTEM_MESSAGE",
-                "ALIVE_MESSAGE",
-                "LOGO",
-                "FOOTER",
-                "CAPTION",
-                "FILE_NAME",
-                "MOVIE_DETAILS_CARD",
-                "EPISODE_DETAILS_CARD",
-                "TIKTOK_DETAILS_MESSAGE",
-                "FB_DETAILS_MESSAGE",
-                "SONG_DETAILS_MESSAGE",
-                "VIDEO_DETAILS_MESSAGE",
-                "TWITTER_DETAILS_MESSAGE",
-                "PORNHUB_DETAILS_MESSAGE",
-                "XVIDEO_DETAILS_MESSAGE",
-                "OMDB_DETAILS_CARD",
-                "TMDB_DETAILS_CARD",
-            ];
-
-            const numrep = setItems.map((key) => `${prefix}setenv ${key} ${text}`);
-
-            let info = `╔══〘 *${bot_title}* 〙══╗\n`;
-            info += `➠ Mode   : 🟢 Set / Apply\n`;
-            info += `➠ Value  : ${text}\n`;
-            info += `➠ Options: ${numrep.length}\n`;
-            info += `╚══════════════════╝\n\n`;
-            info += `╭━━━━❮ *CUSTOMIZABLE* ❯━⊷\n`;
-            info += setItems
-                .map(
-                    (key, i) =>
-                        `┃➠ ${(i + 1).toString().padStart(2, "0")}. ${toSmallCaps(key)}`,
-                )
-                .join("\n");
-            info += `\n╰━━━━━━━━━━━━━━━━━⊷\n`;
-            info += `> _Reply with a number to apply that setting_\n${config.FOOTER}`;
-
-            const sentMsg = await conn.sendMessage(
-                from,
-                { image: { url: config.LOGO }, caption: info },
-                { quoted: mek },
-            );
-            await conn.sendMessage(from, { react: { text: "🎨", key: sentMsg.key } });
-            await storenumrepdata({ key: sentMsg.key, numrep, method: "nondecimal" });
-
-        } catch (e) {
-            console.log(e);
-            await reply(errorMg);
-        }
-    },
-);
-
-cmd(
-    {
         pattern: "setting",
         react: "🗃",
         alias: ["settings"],
@@ -1082,7 +794,7 @@ cmd(
                     key: "AI_MODE",
                     name: "Chat Bot Mode",
                     type: "boolean",
-                    desc: "Enable AI chatbot responses",
+                    desc: "Public chatbot for everyone: private chat just ask, groups mention bot",
                 },
                 {
                     key: "OWNER_REACT",
@@ -1108,12 +820,6 @@ cmd(
                     options: ["only_inbox", "only_group", "all"],
                     desc: "Where anti-delete should work",
                 },
-                {
-                    key: "ANTI_MENTION",
-                    name: "Anti Mention",
-                    type: "boolean",
-                    desc: "Auto-reply when bot is mentioned in groups",
-                },
             ];
 
             // Compact dashboard, same design as the group settings menu:
@@ -1127,7 +833,7 @@ cmd(
                 AUTO_REPLY: "💬", AUTO_RECORDING: "⏺️", AUTO_TYPING: "⌨️",
                 ALLWAYS_ONLINE: "🟢", WORK_TYPE: "🌐", LANG: "🗣️",
                 AI_MODE: "🧠", OWNER_REACT: "👑", XVIDEO_DL: "🔞",
-                MOVIE_DL: "🎬", ANTI_DELETE_WORK: "♻️", ANTI_MENTION: "🔕",
+                MOVIE_DL: "🎬", ANTI_DELETE_WORK: "♻️",
             };
             let info = header;
             const numrep = [];
@@ -1301,7 +1007,7 @@ cmd(
             if (!isOwners) return await reply(ownerMg);
 
             const [setting, ...valueParts] = args;
-            const data = valueParts.join(" ").trim();
+            let data = valueParts.join(" ").trim();
 
             if (!setting || !data) {
                 return reply(
@@ -1310,10 +1016,13 @@ cmd(
             }
 
             if (setting === "PREFIX") {
-                const allowedPattern =
-                    /^[a-zA-Z0-9~@#$%^&*()_+{}|":<>?/.,';\][=\-]{1}$/;
-                if (!allowedPattern.test(data))
-                    return reply(setting + badApply);
+                const check = validatePrefix(data);
+                if (!check.ok)
+                    return reply(
+                        "⚠️ Prefix must be 1-3 symbols (e.g. , or !!) or none.\n" +
+                        `Example: ${config.PREFIX}prefix ,  |  ${config.PREFIX}prefix none`,
+                    );
+                data = check.value;
             } else if (setting === "LOGO") {
                 if (!data.startsWith("https://"))
                     return reply(setting + badApply);
@@ -1331,8 +1040,9 @@ cmd(
             }
 
             await ymd_db.input(tableName, setting, data);
-            // Update in-memory config immediately
-            config[setting] = data;
+            // Update in-memory config immediately ("" = no-prefix mode)
+            config[setting] =
+                setting === "PREFIX" ? normalizePrefix(data) : data;
             await reply(
                 `*🔁 ${setting.toUpperCase()} UPDATE:*\n\n👨🏻‍🔧 ➠ [ "${data}" ]`,
             );
@@ -1361,9 +1071,9 @@ cmd(
 cmd(
     {
         pattern: "botpic",
-        alias: ["botimg"],
+        alias: ["botimg", "setlogo"],
         react: "🖼️",
-        desc: "Set bot picture/logo URL",
+        desc: "Set bot logo/picture (URL or reply to image)",
         category: "owner",
         filename: __filename,
     },
@@ -1414,13 +1124,13 @@ cmd(
                     `${toBold("🖼️ Bot Picture Settings")}\n\n` +
                     `${toSmallCaps("current")}: ${currentPic}\n\n` +
                     `${toSmallCaps("usage")}:\n` +
-                    `• Reply to an image with .botpic\n` +
-                    `• .botpic <image_url> - Set new bot picture\n` +
-                    `• .botpic reset - Reset to default`
+                    `• Reply to an image with .setlogo\n` +
+                    `• .setlogo <image_url> - Set new bot logo\n` +
+                    `• .setlogo default - Reset to default`
                 );
             }
 
-            if (url.toLowerCase() === "reset") {
+            if (["reset", "default", "none"].includes(url.toLowerCase())) {
                 await ymd_db.input(tableName, "ALIVE_LOGO", "");
                 config.ALIVE_LOGO = "";
                 config.LOGO = config.DEFAULT_LOGO || "";
@@ -2635,7 +2345,7 @@ Example:
 ➠ Directed By : ${movieDirector}
 ➠ Cast        : ${movieCast}
 
-➠ After setting the message, use ${prefix}apply to apply changes.
+➠ After setting the message, use ${prefix}setenv to apply changes.
 `;
 
             const sentMsg = await conn.sendMessage(from, {
@@ -2687,7 +2397,7 @@ Example:
 ➠ Release Date  : ${epReleasedate}
 ➠ Watch Now     : ${epUrl}
 
-➠ After setting the message, use ${prefix}apply to apply changes.
+➠ After setting the message, use ${prefix}setenv to apply changes.
 `;
             const sentMsg = await conn.sendMessage(from, {
                     text: msgText,
@@ -2736,23 +2446,214 @@ cmd(
 
 cmd(
     {
+        pattern: "prefix",
+        desc: "Change command prefix (or none for no prefix)",
+        category: "owner",
+        react: "⌨️",
+        use: ".prefix <symbol> | .prefix none",
+        filename: __filename,
+    },
+    async (conn, mek, m, { reply, isOwners, q, prefix }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const input = (q || "").trim();
+            const current = displayPrefix(config.PREFIX);
+            if (!input) {
+                return reply(
+                    `*Prefix:* ${current}\n\n` +
+                    `Usage:\n` +
+                    `${prefix}prefix , - use ,play\n` +
+                    `${prefix}prefix none - just say play\n` +
+                    `${prefix}prefix . - back to dot\n\n` +
+                    `Recovery: .prefix always works.`,
+                );
+            }
+            const check = validatePrefix(input);
+            if (!check.ok) {
+                return reply(
+                    "⚠️ Prefix must be 1-3 symbols or none.\n" +
+                    `Example: ${prefix}prefix ,  |  ${prefix}prefix none`,
+                );
+            }
+            await ymd_db.input(tableName, "PREFIX", check.value);
+            config.PREFIX = normalizePrefix(check.value);
+            if (check.value === "none") {
+                return reply(
+                    "✅ *No-prefix mode ON*\n\n" +
+                    "Just say: play faded\n" +
+                    "Dot commands still work too.\n" +
+                    "Change back: .prefix .",
+                );
+            }
+            return reply(
+                `✅ *Prefix updated:* ${check.value}\n\n` +
+                `Example: ${check.value}play faded\n` +
+                `Recovery: .prefix always works.`,
+            );
+        } catch (e) {
+            console.error(e);
+            await reply(errorMg, "❌");
+        }
+    },
+);
+
+cmd(
+    {
         pattern: "setname",
         desc: "Change bot name",
         category: "owner",
         react: "🦹‍♀️",
-        use: ".setname NewName",
+        use: ".setname <name> | .setname default",
         filename: __filename,
     },
-    async (conn, mek, m, { reply, isOwners, q }) => {
+    async (conn, mek, m, { reply, isOwners, q, prefix }) => {
         try {
             if (!isOwners) return reply(ownerMg);
-            if (!q)
+            const name = (q || "").trim();
+            if (!name) {
+                const current =
+                    config.BOT_NAME && config.BOT_NAME !== "default"
+                        ? config.BOT_NAME
+                        : "PRINCE-MDX (default)";
                 return reply(
-                    "❗ Please provide a name.\nExample: .setname PRINCE-MDX",
+                    `*Bot name:* ${current}\n\n` +
+                    `Usage:\n` +
+                    `${prefix}setname <name> - set bot name\n` +
+                    `${prefix}setname default - reset`,
                 );
+            }
+            const isReset = name.toLowerCase() === "default";
+            const value = isReset ? "default" : name.slice(0, 60);
+            await ymd_db.input(tableName, "BOT_NAME", value);
+            config.BOT_NAME = value;
+            // Also update the WhatsApp profile name, best effort
+            try {
+                await conn.updateProfileName(isReset ? "PRINCE-MDX" : value);
+            } catch (e) {
+                console.log("setname profile update failed:", e?.message);
+            }
+            reply(
+                isReset
+                    ? "✅ Bot name reset to default: *PRINCE-MDX*"
+                    : `✅ Bot name updated to: *${value}*`,
+            );
+        } catch (e) {
+            console.error(e);
+            await reply(errorMg, "❌");
+        }
+    },
+);
 
-            await conn.updateProfileName(q);
-            reply(`✅ Bot name updated to: *${q}*`);
+cmd(
+    {
+        pattern: "setownername",
+        desc: "Change owner name",
+        category: "owner",
+        react: "👑",
+        use: ".setownername <name> | .setownername default",
+        filename: __filename,
+    },
+    async (conn, mek, m, { reply, isOwners, q, prefix }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const name = (q || "").trim();
+            if (!name) {
+                return reply(
+                    `*Owner name:* ${config.OWNER_NAME || "PRINCE"}\n\n` +
+                    `Usage:\n` +
+                    `${prefix}setownername <name> - set owner name\n` +
+                    `${prefix}setownername default - reset`,
+                );
+            }
+            const isReset = name.toLowerCase() === "default";
+            const value = isReset ? "PRINCE" : name.slice(0, 60);
+            await ymd_db.input(tableName, "OWNER_NAME", value);
+            config.OWNER_NAME = value;
+            reply(`✅ Owner name updated to: *${value}*`);
+        } catch (e) {
+            console.error(e);
+            await reply(errorMg, "❌");
+        }
+    },
+);
+
+cmd(
+    {
+        pattern: "setownernumber",
+        desc: "Change owner number",
+        category: "owner",
+        react: "📱",
+        use: ".setownernumber <number>",
+        filename: __filename,
+    },
+    async (conn, mek, m, { reply, isOwners, q, prefix }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const input = (q || "").trim();
+            if (!input) {
+                return reply(
+                    `*Owner number:* ${config.OWNER_NUMBER || "not set"}\n\n` +
+                    `Usage:\n` +
+                    `${prefix}setownernumber 2376xxxxxxx`,
+                );
+            }
+            const digits = input.replace(/[+\s-]/g, "");
+            if (!/^\d{7,15}$/.test(digits)) {
+                return reply(
+                    "⚠️ Invalid number. Use 7-15 digits with country code.\n" +
+                    `Example: ${prefix}setownernumber 2376xxxxxxx`,
+                );
+            }
+            await ymd_db.input(tableName, "OWNER_NUMBER", digits);
+            config.OWNER_NUMBER = digits;
+            reply(`✅ Owner number updated to: *${digits}*`);
+        } catch (e) {
+            console.error(e);
+            await reply(errorMg, "❌");
+        }
+    },
+);
+
+cmd(
+    {
+        pattern: "settimezone",
+        desc: "Change bot time zone",
+        category: "owner",
+        react: "🕐",
+        use: ".settimezone <zone> | .settimezone default",
+        filename: __filename,
+    },
+    async (conn, mek, m, { reply, isOwners, q, prefix }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const input = (q || "").trim();
+            if (!input) {
+                return reply(
+                    `*Time zone:* ${config.TIME_ZONE || "Africa/Douala"}\n\n` +
+                    `Usage:\n` +
+                    `${prefix}settimezone Africa/Douala\n` +
+                    `${prefix}settimezone UTC\n` +
+                    `${prefix}settimezone default - reset`,
+                );
+            }
+            let zone = input;
+            if (input.toLowerCase() === "default") {
+                zone = "Africa/Douala";
+            } else {
+                try {
+                    zone = new Intl.DateTimeFormat(undefined, {
+                        timeZone: input,
+                    }).resolvedOptions().timeZone;
+                } catch (e) {
+                    return reply(
+                        "⚠️ Invalid time zone.\n" +
+                        `Examples: ${prefix}settimezone Africa/Douala | ${prefix}settimezone UTC`,
+                    );
+                }
+            }
+            await ymd_db.input(tableName, "TIME_ZONE", zone);
+            config.TIME_ZONE = zone;
+            reply(`✅ Time zone updated to: *${zone}*`);
         } catch (e) {
             console.error(e);
             await reply(errorMg, "❌");

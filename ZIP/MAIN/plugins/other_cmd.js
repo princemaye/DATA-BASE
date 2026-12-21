@@ -5,7 +5,7 @@ const config = require("../config");
 const { PRINCE_API_KEY } = require("../lib/prince-api");
 const qrcode = require("qrcode");
 const WEATHER_API_KEY = "2244e068bad8437c93efe32310cad85a";
-const { python } = require('compile-run');
+const { extractAfterCommand, parseRunpyInput, runPython, formatRunResult } = require('../lib/runpy');
 const math = require("mathjs");
 
 // ============================= L A N G U A G E =============================
@@ -315,24 +315,51 @@ cmd({
     pattern: "runpy",
     react: "🐍",
     alias: ["pyexec", "pythonrun"],
-    desc: "Run quoted Python code",
+    desc: "Run Python code (inline or reply). Add --- then answer lines for input()",
     category: "other",
-    use: "runpy <reply python code>",
+    use: "runpy <python code> [--- <answers, one per line>]",
     filename: __filename
-}, async (conn, mek, m, { reply }) => {
+}, async (conn, mek, m, { reply, body, command }) => {
     try {
-        if (m.quoted && m.quoted.msg) {
-            const code = m.quoted.msg.trim();
-            const result = await python.runSource(code);
+        // Inline code after the command (raw body keeps newlines/indent),
+        // or reply to a code message. Answers for input() go after a
+        // --- separator line, in either style.
+        const inline = extractAfterCommand(body, command);
+        const quotedText = (m.quoted && typeof m.quoted.msg === 'string') ? m.quoted.msg : '';
 
-            if (result.stdout) await reply(`✅ *Output:*\n\`\`\`\n${result.stdout.trim()}\n\`\`\``);
-            if (result.stderr) await reply(`⚠️ *Error:*\n\`\`\`\n${result.stderr.trim()}\n\`\`\``);
+        let parsed;
+        if (inline.trim() && parseRunpyInput(inline).code) {
+            parsed = parseRunpyInput(inline);
+            // Reply-to-code + ".runpy --- answers": inline is only answers.
+            if (quotedText && !parsed.code.replace(/^-+$/gm, '').trim()) {
+                parsed = { code: parseRunpyInput(quotedText).code, stdin: parsed.stdin, hasStdin: parsed.hasStdin };
+            }
+        } else if (quotedText) {
+            parsed = parseRunpyInput(quotedText);
+            if (inline.trim()) {
+                const extra = parseRunpyInput(inline);
+                parsed.stdin = extra.hasStdin ? extra.stdin : inline.trim();
+                parsed.hasStdin = true;
+            }
         } else {
-            return reply(pythonCodeError);
+            return reply(
+                "🐍 *Run Python*\n\n" +
+                "Send code with the command:\n" +
+                "```\n.runpy\nprint(\"Hello\")\n```\n" +
+                "Or reply to a code message with `.runpy`.\n\n" +
+                "Code uses `input()`? Add answers after a `---` line:\n" +
+                "```\n.runpy\nname = input(\"Name? \")\nprint(\"Hello\", name)\n---\nPrince\n```"
+            );
         }
+
+        if (!parsed.code.trim()) return reply(pythonCodeError);
+
+        const result = await runPython(parsed.code, { stdin: parsed.stdin });
+        const noInputProvided = !parsed.hasStdin && /\binput\s*\(/.test(parsed.code);
+        await reply(formatRunResult(result, { noInputProvided }));
     } catch (err) {
-        console.error("❌ Compile error:", err);
-        await reply(`${pythonRunError}\n\`\`\`\n${err.stderr || err.message}\n\`\`\``);
+        console.error("❌ runpy error:", err);
+        await reply(`${pythonRunError}\n\`\`\`\n${err.message}\n\`\`\``);
     }
 });
 

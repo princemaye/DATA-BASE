@@ -250,36 +250,42 @@ async (conn, mek, m, { from, reply, q }) => {
 });
 
 //============================ IMAGE GENERATION ============================
+// Prince API imagine (one call, 5-60s): .imagine <prompt> | <style> | <ratio>
 cmd({
     pattern: "imagine",
     react: "🎨",
     alias: ["imagegen", "imagegenai", "ai7", "genimg"],
-    desc: "Generate an image from text",
+    desc: "Generate an image from text (optional | style | ratio)",
     category: "ai",
-    use: "imagine <prompt>",
+    use: "imagine <prompt> | anime | 16:9",
     filename: __filename
 },
 async (conn, mek, m, { from, reply, q }) => {
     try {
-        if (!q) return await reply("❗️Please provide an image description", '🎨');
-
-        await reply("🎨 Generating image, please wait...");
-
-        const res1 = await fetchJson("https://api.dreaded.site/api/imagine?text=" + encodeURIComponent(q)).catch(() => null);
-
-        if (res1?.success && res1?.result) {
-            await conn.sendMessage(from, { 
-                image: { url: res1.result }, 
-                caption: `🎨 *Image Generated*\n\n📝 Prompt: ${q}\n\n${config.FOOTER}` 
-            }, { quoted: mek });
-        } else {
-            await reply("❌ Image generation failed. Please try again later.");
+        if (!q) return reply("🎨 Describe the image.\nExample: .imagine a cat in space\nOptional: .imagine a cat | anime | 16:9");
+        const parts = q.split("|").map((x) => x.trim()).filter(Boolean);
+        const prompt = parts[0];
+        let style, ratio;
+        for (const part of parts.slice(1)) {
+            if (/^\d{1,2}:\d{1,2}$/.test(part)) ratio = part;
+            else style = part;
         }
-
+        await m.react("⏳");
+        const { data } = await axios.get(`${PRINCE_API_BASE}/imagine`, {
+            params: { apikey: PRINCE_API_KEY, prompt, style, ratio },
+            timeout: 180000,
+        });
+        const imageUrl = data?.result?.image_url;
+        if (!data?.success || !imageUrl) throw new Error(data?.error || "API returned no image");
+        await m.react("✅");
+        return conn.sendMessage(from, {
+            image: { url: imageUrl },
+            caption: `🎨 *${prompt.slice(0, 200)}*${style ? `\n🖌️ ${style}` : ""}${ratio ? ` · ${ratio}` : ""}\n> ${config.FOOTER}`,
+        }, { quoted: mek });
     } catch (e) {
-        await conn.sendMessage(from, { react: { text: '❌', key: mek.key } });
-        console.error(e);
-        await reply("❌ Image generation failed. Please try again later.");
+        console.error("imagine error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Image failed: ${e.response?.data?.error || (e.code === "ECONNABORTED" ? "timed out, try again" : e.message)}`);
     }
 });
 
@@ -803,48 +809,57 @@ cmd({
     pattern: 'tts',
     alias: ['texttospeech', 'speak'],
     react: '🔊',
-    desc: 'Convert text to speech audio',
+    desc: 'Convert text to a voice note (optional | voice, see .voices)',
     category: 'ai',
-    use: 'tts <text>',
+    use: 'tts <text> | fr_female',
     filename: __filename,
 }, async (conn, mek, m, { from, reply, q }) => {
     try {
-        const voice = 'en_uk_female';
-
         let text = (q || '').trim();
-
-        // If no text typed, try to use quoted message text
         if (!text && m.quoted) {
             const qt = m.quoted;
-            text = (typeof qt.msg === 'string')
-                ? qt.msg
-                : (qt.msg?.text || qt.msg?.caption || '');
+            text = (typeof qt.msg === 'string') ? qt.msg : (qt.msg?.text || qt.msg?.caption || '');
         }
-
-        if (!text) return reply(
-            `🔊 *Text To Speech*\n\n` +
-            `Usage: *.tts <text>*\n` +
-            `Or reply to any message with *.tts*`
-        );
-
-        await reply(`🔊 Generating speech...`);
-
-        const url = `${PRINCE_API_BASE}/tts?apikey=${PRINCE_API_KEY}&text=${encodeURIComponent(text)}&voice=${voice}`;
-
-        const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 20000 });
-
-        const audioBuffer = Buffer.from(res.data);
-
-        if (!audioBuffer.length) return reply('❌ Failed to generate audio. Please try again.');
-
-        await conn.sendMessage(from, {
-            audio: audioBuffer,
-            mimetype: 'audio/mpeg',
-            ptt: false,
-        }, { quoted: mek });
-
+        if (!text) return reply("🔊 Usage: *.tts <text>*\nOptional voice: *.tts hello | fr_female* (list: *.voices*)\nOr reply to a message with *.tts*");
+        let voice = 'en_uk_female';
+        const parts = text.split('|').map((x) => x.trim());
+        if (parts.length > 1 && /^[a-z]{2}_[a-z0-9_]+$/i.test(parts[parts.length - 1])) {
+            voice = parts.pop().toLowerCase();
+            text = parts.join('|').trim();
+        }
+        if (text.length > 1000) return reply("❌ Text too long (max 1000 characters).");
+        await m.react("⏳");
+        // WhatsApp voice notes (ptt) must be OGG/Opus — MP3 ptt won't play.
+        const { data } = await axios.get(`${PRINCE_API_BASE}/tts`, {
+            params: { apikey: PRINCE_API_KEY, text, voice, lang: voice.split('_')[0], format: 'ogg' },
+            timeout: 60000,
+        });
+        const audioUrl = data?.result?.audio_url;
+        if (!data?.success || !audioUrl) throw new Error(data?.error || "API returned no audio");
+        try {
+            const audioRes = await axios.get(audioUrl, { responseType: 'arraybuffer', timeout: 60000 });
+            await m.react("✅");
+            return conn.sendMessage(from, {
+                audio: Buffer.from(audioRes.data),
+                mimetype: 'audio/ogg; codecs=opus',
+                ptt: true,
+            }, { quoted: mek });
+        } catch (_) {
+            // Fallback: MP3 as normal audio (ptt:false) so it still plays.
+            const { data: mp3Data } = await axios.get(`${PRINCE_API_BASE}/tts`, {
+                params: { apikey: PRINCE_API_KEY, text, voice, lang: voice.split('_')[0] },
+                timeout: 60000,
+            });
+            await m.react("✅");
+            return conn.sendMessage(from, {
+                audio: { url: mp3Data.result.audio_url },
+                mimetype: 'audio/mpeg',
+                ptt: false,
+            }, { quoted: mek });
+        }
     } catch (e) {
         console.error('TTS error:', e.message);
-        reply('❌ *Failed to generate speech. Please try again.*');
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Speech failed: ${e.response?.data?.error || e.message}\nCheck the voice name with *.voices*`);
     }
 });

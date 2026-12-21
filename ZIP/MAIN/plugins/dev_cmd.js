@@ -2,6 +2,7 @@ const { cmd, commands } = require("../command");
 const config = require('../config');
 const fs = require("fs");
 const path = require("path");
+const { extractJsCode, runJs, formatJsResult } = require("../lib/runjs");
 
 cmd(
   {
@@ -208,6 +209,52 @@ cmd(
     }
 
     await conn.sendMessage(from, { text }, { quoted: mek });
+  },
+);
+
+cmd(
+  {
+    pattern: "runjs",
+    alias: ["runjavascript", "jsexec"],
+    desc: "Run JavaScript with Baileys context (Dev only)",
+    category: "dev",
+    react: "🟨",
+    use: ".runjs <js code>",
+    filename: __filename,
+  },
+  async (conn, mek, m, { from, body, command, isGroup, sender, senderNumber, pushname, groupMetadata, reply, isDev }) => {
+    // Baileys access = full bot control, so developer-only, no exceptions.
+    if (!isDev) {
+      return reply("❌ This command is for developers only!");
+    }
+
+    const quotedText = (m.quoted && typeof m.quoted.msg === "string") ? m.quoted.msg : "";
+    const code = extractJsCode(body, command, quotedText);
+
+    if (!code.trim()) {
+      return reply(
+        "🟨 *Run JavaScript* (dev only)\n\n" +
+        "Send code with the command, or reply to a code message:\n" +
+        "```\n.runjs await conn.sendMessage(from, { text: 'hi' })\n```\n\n" +
+        "Available: `conn` (Baileys socket), `m`, `mek`, `from`, `sender`, " +
+        "`isGroup`, `pushname`, `config`, `reply`, `require`, `sleep`, `console.log`\n\n" +
+        "Examples:\n" +
+        "• `.runjs conn.user`\n" +
+        "• `.runjs m.pushName`\n" +
+        "• `.runjs return await conn.groupMetadata(from)`"
+      );
+    }
+
+    try {
+      const result = await runJs(code, {
+        conn, mek, m, from, sender, senderNumber,
+        isGroup, pushname, groupMetadata, config, reply,
+      });
+      await reply(formatJsResult(result));
+    } catch (err) {
+      console.error("❌ runjs error:", err);
+      await reply(`⚠️ *Error:*\n\`\`\`\n${err.message}\n\`\`\``);
+    }
   },
 );
 

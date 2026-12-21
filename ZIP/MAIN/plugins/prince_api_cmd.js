@@ -1,0 +1,481 @@
+// ============================= PRINCE API COMMANDS =============================
+// Commands powered by PrinceTech API (https://api.princetechn.com):
+// anime data + reaction images, audio editing, image enhancement.
+const { cmd } = require("../command");
+const config = require("../config");
+const axios = require("axios");
+const { PRINCE_API_KEY } = require("../lib/prince-api");
+const { uploadToCatbox } = require("../lib/functions");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+
+const API = "https://api.princetechn.com/api";
+
+async function princeApi(path, params = {}, timeout = 180000) {
+    const { data } = await axios.get(`${API}${path}`, {
+        params: { apikey: PRINCE_API_KEY, ...params },
+        timeout,
+    });
+    if (!data?.success) throw new Error(data?.error || data?.message || "Prince API returned no result");
+    return data.result;
+}
+
+// AI generation (music/video) takes 1-3 minutes in ONE call — the request
+// must stay open, so these get a 15-minute timeout, not the default 3.
+const GEN_TIMEOUT = 900000;
+
+function apiError(e) {
+    if (e.code === "ECONNABORTED") return "Generation took too long and timed out. Try again.";
+    return e.response?.data?.error || e.response?.data?.message || e.message;
+}
+
+// Resolve media input: a URL in the args, or the quoted media uploaded
+// to a public URL the API can fetch.
+async function mediaInputUrl(q, quoted, m, kind) {
+    const urlArg = String(q || "").split(/\s+/).find((arg) => /^https?:\/\//i.test(arg));
+    if (urlArg) return urlArg;
+    const target = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : null);
+    if (!target) return null;
+    const type = target.type || target.mtype || "";
+    const mime = target.mimetype || target.msg?.mimetype || "";
+    if (!type.includes(kind) && !mime.startsWith(`${kind}/`)) return null;
+    const buffer = await target.download();
+    if (!buffer?.length) return null;
+    const ext = (mime.split("/")[1] || (kind === "audio" ? "mp3" : "jpg")).split(";")[0];
+    return uploadToCatbox(buffer, `prince-${kind}-${Date.now()}.${ext}`);
+}
+
+
+// WhatsApp cannot play a raw .gif sent as video (shows blank), so convert
+// reaction GIFs to MP4 with ffmpeg before sending with gifPlayback.
+function findFfmpeg() {
+    try {
+        const staticPath = require("ffmpeg-static");
+        if (staticPath && fs.existsSync(staticPath)) return staticPath;
+    } catch (_) {}
+    if (fs.existsSync("/app/vendor/ffmpeg/ffmpeg")) return "/app/vendor/ffmpeg/ffmpeg";
+    return "ffmpeg";
+}
+
+async function gifToMp4(gifBuffer) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prince-gif-"));
+    const input = path.join(dir, "in.gif");
+    const output = path.join(dir, "out.mp4");
+    try {
+        fs.writeFileSync(input, gifBuffer);
+        await new Promise((resolve, reject) => {
+            const proc = spawn(findFfmpeg(), [
+                "-y", "-i", input,
+                "-movflags", "faststart",
+                "-pix_fmt", "yuv420p",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                output,
+            ]);
+            let stderr = "";
+            proc.stderr.on("data", (d) => { stderr += d; });
+            proc.on("error", reject);
+            proc.on("close", (code) => code === 0
+                ? resolve()
+                : reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-200)}`)));
+        });
+        return fs.readFileSync(output);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+function animeCard(a) {
+    const title = a.title?.english || a.title?.romaji || "Unknown";
+    const lines = [
+        `🎌 *${title}*`,
+        a.title?.romaji && a.title.romaji !== title ? `🇯🇵 ${a.title.romaji}` : "",
+        `⭐ Score: ${a.score ?? "?"}/100`,
+        `📺 ${a.format || "?"} · ${a.episodes ?? "?"} episodes · ${a.status || "?"}`,
+        a.seasonYear ? `📅 ${a.season || ""} ${a.seasonYear}` : "",
+        a.genres?.length ? `🏷️ ${a.genres.join(", ")}` : "",
+        a.synopsis ? `\n${String(a.synopsis).slice(0, 400)}${a.synopsis.length > 400 ? "…" : ""}` : "",
+        a.url ? `\n🔗 ${a.url}` : "",
+        `\n> ${config.FOOTER}`,
+    ].filter(Boolean);
+    return lines.join("\n");
+}
+
+// ============================= ANIME DATA =============================
+cmd({
+    pattern: "anime",
+    alias: ["animesearch", "animeinfo"],
+    react: "🎌",
+    desc: "Search anime info by name",
+    category: "anime",
+    use: "anime <name>",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        if (!q) return reply("🎌 Give me an anime name.\nExample: .anime naruto");
+        const result = await princeApi("/anime/search", { q });
+        const top = result?.results?.[0];
+        if (!top) return reply(`❌ No anime found for "${q}".`);
+        if (top.cover) {
+            return conn.sendMessage(from, { image: { url: top.cover }, caption: animeCard(top) }, { quoted: mek });
+        }
+        return reply(animeCard(top));
+    } catch (e) {
+        console.error("anime cmd error:", e.message);
+        return reply(`❌ Failed: ${e.message}`);
+    }
+});
+
+const animeLists = [
+    ["trendinganime", ["animetrending"], "trending", "🔥 Trending Anime"],
+    ["popularanime", ["animepopular"], "popular", "🏆 Popular Anime"],
+    ["upcominganime", ["animeupcoming"], "upcoming", "🔜 Upcoming Anime"],
+    ["seasonalanime", ["animeseasonal"], "seasonal", "🌸 Seasonal Anime"],
+];
+for (const [pattern, alias, endpoint, heading] of animeLists) {
+    cmd({
+        pattern, alias, react: "🎌",
+        desc: `Show ${heading.replace(/^\S+\s/, "").toLowerCase()}`,
+        category: "anime", use: pattern, filename: __filename
+    }, async (conn, mek, m, { from, reply }) => {
+        try {
+            const list = await princeApi(`/anime/${endpoint}`);
+            const items = (Array.isArray(list) ? list : list?.results || []).slice(0, 10);
+            if (!items.length) return reply("❌ Nothing found right now.");
+            let text = `${heading}\n`;
+            items.forEach((a, i) => {
+                const title = a.title?.english || a.title?.romaji || "Unknown";
+                text += `\n${i + 1}. *${title}* ⭐${a.score ?? "?"} · ${a.format || "?"} · ${a.episodes ?? "?"} eps`;
+            });
+            text += `\n\n> ${config.FOOTER}`;
+            const cover = items[0]?.cover;
+            if (cover) return conn.sendMessage(from, { image: { url: cover }, caption: text }, { quoted: mek });
+            return reply(text);
+        } catch (e) {
+            console.error(`${pattern} error:`, e.message);
+            return reply(`❌ Failed: ${e.message}`);
+        }
+    });
+}
+
+cmd({
+    pattern: "animechar",
+    alias: ["animecharacter"],
+    react: "🎌",
+    desc: "Search an anime character",
+    category: "anime",
+    use: "animechar <name>",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        if (!q) return reply("🎌 Give me a character name.\nExample: .animechar naruto uzumaki");
+        const result = await princeApi("/anime/character", { q });
+        const top = (Array.isArray(result) ? result : result?.results || [])[0] || result;
+        if (!top?.name) return reply(`❌ No character found for "${q}".`);
+        const name = top.name?.full || top.name;
+        let text = `🎌 *${name}*`;
+        if (top.description) text += `\n\n${String(top.description).slice(0, 500)}${top.description.length > 500 ? "…" : ""}`;
+        if (top.url) text += `\n\n🔗 ${top.url}`;
+        text += `\n\n> ${config.FOOTER}`;
+        const image = top.image?.large || top.image?.medium || top.image;
+        if (image) return conn.sendMessage(from, { image: { url: image }, caption: text }, { quoted: mek });
+        return reply(text);
+    } catch (e) {
+        console.error("animechar error:", e.message);
+        return reply(`❌ Failed: ${e.message}`);
+    }
+});
+
+// ============================= ANIME REACTIONS / IMAGES =============================
+const reactions = [
+    ["hug", "🤗", "hugs"], ["kiss", "😘", "kisses"], ["pat", "🥰", "pats"],
+    ["slap", "👋", "slaps"], ["poke", "👉", "pokes"], ["cuddle", "🫂", "cuddles"],
+    ["wave", "👋", "waves at"], ["wink", "😉", "winks at"], ["dance", "💃", "dances"],
+    ["cry", "😢", "cries"], ["blush", "😊", "blushes"], ["happy", "😄", "is happy"],
+    ["smile", "😁", "smiles"], ["husbando", "💙", ""], ["kitsune", "🦊", ""],
+];
+for (const [pattern, react, verb] of reactions) {
+    cmd({
+        pattern, react,
+        desc: verb ? `Send a ${pattern} anime reaction` : `Get a random ${pattern} image`,
+        category: "anime", use: pattern, filename: __filename
+    }, async (conn, mek, m, { from, reply, sender }) => {
+        try {
+            const url = await princeApi(`/anime/${pattern}`);
+            if (!url || typeof url !== "string") return reply("❌ No image returned, try again.");
+            const mentioned = m.mentionedJid?.[0];
+            const caption = verb
+                ? `${react} @${(sender || "").split("@")[0]} ${verb}${mentioned ? ` @${mentioned.split("@")[0]}` : ""}`
+                : `${react} *${pattern}*\n> ${config.FOOTER}`;
+            const mentions = [sender, mentioned].filter(Boolean);
+            const isGif = /\.gif($|\?)/i.test(url);
+            if (isGif) {
+                const { data: gifBuffer } = await axios.get(url, {
+                    responseType: "arraybuffer", timeout: 60000,
+                });
+                try {
+                    const mp4 = await gifToMp4(Buffer.from(gifBuffer));
+                    return conn.sendMessage(from, {
+                        video: mp4, gifPlayback: true, caption, mentions
+                    }, { quoted: mek });
+                } catch (convErr) {
+                    console.error(`${pattern} gif convert failed:`, convErr.message);
+                    return conn.sendMessage(from, {
+                        image: Buffer.from(gifBuffer), caption, mentions
+                    }, { quoted: mek });
+                }
+            }
+            return conn.sendMessage(from, { image: { url }, caption, mentions }, { quoted: mek });
+        } catch (e) {
+            console.error(`${pattern} error:`, e.message);
+            return reply(`❌ Failed: ${e.message}`);
+        }
+    });
+}
+
+// ============================= AUDIO EDITING =============================
+// Reply to an audio/voice note (or pass an audio URL).
+const audioTools = [
+    ["bassboost", [], "🔊", "bassboost", "Boost the bass of an audio"],
+    ["basscut", [], "🔉", "basscut", "Cut the bass of an audio"],
+    ["vocalremove", ["instrumental", "novocals"], "🎤", "vocal-remove", "Remove vocals (instrumental)"],
+    ["vocals", ["acapella", "vocalisolate"], "🎙️", "vocal-isolate", "Isolate vocals (acapella)"],
+    ["nightcore", [], "🌙", "nightcore", "Nightcore version of an audio"],
+    ["slowed", ["slowedreverb"], "🐌", "slowed-reverb", "Slowed + reverb version"],
+    ["reverseaudio", ["reverse"], "⏪", "reverse", "Reverse an audio"],
+    ["audio8d", ["8d"], "🎧", "8d", "8D audio effect"],
+    ["reverb", [], "🏛️", "reverb", "Add reverb to an audio"],
+];
+for (const [pattern, alias, react, endpoint, desc] of audioTools) {
+    cmd({
+        pattern, alias, react, desc,
+        category: "convert", use: `${pattern} (reply to audio)`, filename: __filename
+    }, async (conn, mek, m, { from, q, quoted, reply }) => {
+        try {
+            const inputUrl = await mediaInputUrl(q, quoted, m, "audio");
+            if (!inputUrl) return reply(`📌 Reply to an audio with .${pattern}, or pass an audio URL.`);
+            await m.react("⏳");
+            const result = await princeApi(`/tools/audio/${endpoint}`, { url: inputUrl });
+            const outputUrl = result?.audio_url || result?.url;
+            if (!outputUrl) throw new Error("API returned no audio");
+            await m.react("✅");
+            return conn.sendMessage(from, {
+                audio: { url: outputUrl },
+                mimetype: "audio/mpeg",
+                fileName: result.filename || `${pattern}.mp3`,
+            }, { quoted: mek });
+        } catch (e) {
+            console.error(`${pattern} error:`, e.message);
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ Failed: ${e.response?.data?.message || e.message}`);
+        }
+    });
+}
+
+// ============================= IMAGE ENHANCE TOOLS =============================
+// Reply to an image (or pass an image URL). HD/upscale lives in convert_cmd.
+const imageTools = [
+    ["faceenhance", [], "😊", "face-enhance", "Enhance faces in an image"],
+    ["facerestore", [], "🪄", "face-restore", "Restore a blurry face"],
+    ["colorize", [], "🎨", "colorize", "Colorize a black & white image"],
+    ["deblur", [], "🔍", "deblur", "Remove blur from an image"],
+    ["lowlight", ["brighten"], "💡", "lowlight", "Brighten a dark image"],
+    ["animeenhance", [], "🎌", "anime-enhance", "Enhance an anime image"],
+];
+for (const [pattern, alias, react, endpoint, desc] of imageTools) {
+    cmd({
+        pattern, alias, react, desc,
+        category: "convert", use: `${pattern} (reply to image)`, filename: __filename
+    }, async (conn, mek, m, { from, q, quoted, reply }) => {
+        try {
+            const inputUrl = await mediaInputUrl(q, quoted, m, "image");
+            if (!inputUrl) return reply(`📌 Reply to an image with .${pattern}, or pass an image URL.`);
+            await m.react("⏳");
+            const result = await princeApi(`/tools/image/${endpoint}`, { url: inputUrl });
+            const outputUrl = result?.image_url || result?.url;
+            if (!outputUrl) throw new Error("API returned no image");
+            await m.react("✅");
+            return conn.sendMessage(from, {
+                image: { url: outputUrl },
+                caption: `${react} *${desc}*\n> ${config.FOOTER}`,
+            }, { quoted: mek });
+        } catch (e) {
+            console.error(`${pattern} error:`, e.message);
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ Failed: ${e.response?.data?.message || e.message}`);
+        }
+    });
+}
+
+// ============================= AI MUSIC / VIDEO =============================
+// One call returns the finished file; generation takes 1-3 minutes.
+cmd({
+    pattern: "aimusic",
+    alias: ["aisong", "musicgen"],
+    react: "🎵",
+    desc: "Generate an AI song from a prompt",
+    category: "ai",
+    use: "aimusic <prompt> | <style>",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        if (!q) return reply("🎵 Describe your song.\nExample: .aimusic happy song about sunshine | afrobeats\nAdd 'instrumental' for a beat with no vocals.");
+        const instrumental = /\binstrumental\b/i.test(q);
+        const [promptPart, stylePart] = q.split("|").map((s) => s.trim());
+        const prompt = promptPart.replace(/\binstrumental\b/i, "").trim() || promptPart;
+        await reply(`🎵 Generating your ${instrumental ? "instrumental" : "song"}... takes 1-3 minutes, please wait.`);
+        await m.react("⏳");
+        const result = instrumental
+            ? await princeApi("/ai/music/instrumental", { prompt, duration: 15 }, GEN_TIMEOUT)
+            : await princeApi("/ai/music/song", { prompt, style: stylePart || undefined }, GEN_TIMEOUT);
+        const audioUrl = result?.audio_url || result?.url;
+        if (!audioUrl) throw new Error("API returned no audio");
+        await m.react("✅");
+        await conn.sendMessage(from, {
+            audio: { url: audioUrl },
+            mimetype: "audio/mpeg",
+            fileName: result.filename || `${(result.title || "ai-music").replace(/[^\w -]/g, "")}.mp3`,
+        }, { quoted: mek });
+        const title = result.title ? `🎵 *${result.title}*` : "🎵 *Your AI song*";
+        const lyrics = result.lyrics ? `\n\n${String(result.lyrics).slice(0, 800)}${result.lyrics.length > 800 ? "…" : ""}` : "";
+        return reply(`${title}${lyrics}\n\n> ${config.FOOTER}`);
+    } catch (e) {
+        console.error("aimusic error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
+cmd({
+    pattern: "aivideo",
+    alias: ["videogen", "texttovideo"],
+    react: "🎬",
+    desc: "Generate an AI video from a prompt (or reply to an image to animate it)",
+    category: "ai",
+    use: "aivideo <prompt>",
+    filename: __filename
+}, async (conn, mek, m, { from, q, quoted, reply }) => {
+    try {
+        if (!q) return reply("🎬 Describe your video.\nExample: .aivideo a red car driving at sunset\nReply to an image to animate it.");
+        const imageUrl = await mediaInputUrl("", quoted, m, "image");
+        await reply("🎬 Generating your video... takes a few minutes, please wait.");
+        await m.react("⏳");
+        const result = imageUrl
+            ? await princeApi("/ai/video/image-to-video", { url: imageUrl, prompt: q }, GEN_TIMEOUT)
+            : await princeApi("/ai/video/text-to-video", { prompt: q, duration: 4 }, GEN_TIMEOUT);
+        const videoUrl = result?.video_url || result?.url;
+        if (!videoUrl) throw new Error("API returned no video");
+        await m.react("✅");
+        return conn.sendMessage(from, {
+            video: { url: videoUrl },
+            caption: `🎬 *${q.slice(0, 100)}*\n> ${config.FOOTER}`,
+        }, { quoted: mek });
+    } catch (e) {
+        console.error("aivideo error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
+// ============================= NEWS / OCR / VOICES =============================
+const NEWS_CATEGORIES = ["world", "africa", "technology", "football", "sports",
+    "business", "entertainment", "health", "science", "politics"];
+function parseNewsArgs(q) {
+    let category = "world", country = "CM";
+    for (const token of String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean)) {
+        if (/^[a-z]{2}$/.test(token) && !NEWS_CATEGORIES.includes(token)) country = token.toUpperCase();
+        else category = token;
+    }
+    return { category, country };
+}
+function formatNews(result) {
+    const articles = (result?.articles || []).slice(0, 10);
+    let text = `📰 *${String(result?.category || "news").toUpperCase()} NEWS*${result?.country ? ` · ${result.country}` : ""}`;
+    articles.forEach((a, i) => {
+        const title = String(a.title || "").trim();
+        text += `\n${i + 1}. ${title.length > 120 ? title.slice(0, 120) + "…" : title}`;
+    });
+    return text + `\n\n> ${config.FOOTER}`;
+}
+
+cmd({
+    pattern: "news",
+    alias: ["headlines", "topnews"],
+    react: "📰",
+    desc: "Latest headlines (category + country code)",
+    category: "other",
+    use: "news [world|africa|technology|football] [CM]",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        const { category, country } = parseNewsArgs(q);
+        await m.react("⏳");
+        const result = await princeApi("/tools/news", { category, country }, 30000);
+        if (!result?.articles?.length) {
+            await m.react("❌");
+            return reply(`📰 No ${category} headlines right now.\nTry: .news africa · .news technology · .news football`);
+        }
+        await m.react("✅");
+        return reply(formatNews(result));
+    } catch (e) {
+        console.error("news error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ News failed: ${apiError(e)}`);
+    }
+});
+
+cmd({
+    pattern: "ocr",
+    alias: ["readimage", "imagetotext", "extracttext"],
+    react: "🔤",
+    desc: "Extract text from an image (reply to image or pass URL)",
+    category: "convert",
+    use: "ocr (reply to image) [fra]",
+    filename: __filename
+}, async (conn, mek, m, { from, q, quoted, reply }) => {
+    try {
+        const langToken = String(q || "").toLowerCase().match(/\b(eng|fra|en|fr)\b/)?.[1];
+        const lang = langToken === "fr" ? "fra" : langToken === "en" ? "eng" : (langToken || "eng");
+        const inputUrl = await mediaInputUrl(q, quoted, m, "image");
+        if (!inputUrl) return reply("📌 Reply to an image with .ocr, or pass an image URL.\nFrench text: .ocr fra");
+        await m.react("⏳");
+        const result = await princeApi("/tools/ocr", { url: inputUrl, lang }, 120000);
+        const text = typeof result === "string" ? result : (result?.text || result?.ocr_text || "");
+        if (!text.trim()) throw new Error("No text found in the image");
+        await m.react("✅");
+        return reply(`🔤 *Extracted text*\n\n${text.slice(0, 3500)}${text.length > 3500 ? "\n…" : ""}\n\n> ${config.FOOTER}`);
+    } catch (e) {
+        console.error("ocr error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ OCR failed: ${apiError(e)}`);
+    }
+});
+
+cmd({
+    pattern: "voices",
+    alias: ["ttsvoices", "voicelist"],
+    react: "🔊",
+    desc: "List voices for .tts",
+    category: "ai",
+    use: "voices",
+    filename: __filename
+}, async (conn, mek, m, { from, reply }) => {
+    try {
+        const result = await princeApi("/ai/tts/voices", {}, 30000);
+        const voices = result?.voices || [];
+        if (!voices.length) return reply("❌ No voices returned, try again.");
+        const byLang = {};
+        for (const v of voices) (byLang[v.lang || "?"] ||= []).push(v.voice);
+        let text = `🔊 *TTS voices (${voices.length})*\nUse: .tts hello | <voice>`;
+        for (const [lang, list] of Object.entries(byLang)) {
+            text += `\n\n*${lang}:* ${list.join(", ")}`;
+        }
+        return reply(text + `\n\n> ${config.FOOTER}`);
+    } catch (e) {
+        console.error("voices error:", e.message);
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
+module.exports = { parseNewsArgs, formatNews };

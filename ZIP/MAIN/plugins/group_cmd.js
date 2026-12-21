@@ -66,27 +66,33 @@ async function updateEnv(
         };
 
         if (!remove) {
-            if (await isInList(setting))
-                return await reply("*⚠️ Already Exists*");
-
             let olddata = await ymd_db.get(tableName, setting);
             if (!Array.isArray(olddata)) olddata = [];
+            // Keep the in-memory config (read by index.js handlers, e.g.
+            // welcome/goodbye) in sync, or toggles only apply on restart.
+            config[setting] = olddata;
+            if (olddata.includes(data))
+                return await reply("*⚠️ Already Exists*");
 
             olddata.push(data);
             await ymd_db.input(tableName, setting, olddata);
+            config[setting] = olddata;
             await reply(`*${setting} Active Succussfully This Group ✅*`);
             await conn.sendMessage(from, {
                 react: { text: "✔", key: mek.key },
             });
         } else {
-            if (!(await isInList(setting)))
+            let array = await ymd_db.get(tableName, setting);
+            if (!Array.isArray(array)) array = [];
+            config[setting] = array;
+            if (!array.includes(data))
                 return await reply("*⚠️ Not Found in List*");
 
-            const array = await ymd_db.get(tableName, setting);
             const indexToRemove = array.indexOf(data);
             if (indexToRemove !== -1) {
                 array.splice(indexToRemove, 1);
                 await ymd_db.input(tableName, setting, array);
+                config[setting] = array;
             }
 
             await reply(`*${setting} Deactive Succussfully This Group ✅*`);
@@ -521,19 +527,41 @@ cmd(
         pattern: "assistant",
         alias: ["chatbot", "aiassistant", "assistantmode"],
         react: "🤖",
-        desc: "Enable or disable the AI chatbot assistant in this group; onlyme restricts replies to you alone, everyone removes that restriction",
+        desc: "Developer assistant on/off in this chat (or say bot name + on/off); onlyme restricts replies to you alone",
         category: "group",
         use: "assistant on | off | status | onlyme | everyone",
         filename: __filename,
     },
     async (conn, mek, m, { from, q, reply, isGroup, isAdmins, isOwners, isDev, prefix, senderNumber, assistantRequest }) => {
         try {
-            if (!isGroup) {
-                return reply("🤖 The AI assistant is developers-only. In private chat a developer can use it anytime; in a group, an admin must also enable it with *" + prefix + "assistant on*.");
-            }
             const action = String(q || "").trim().toLowerCase();
+            if (!isGroup) {
+                // Private chat: developer can switch the assistant off/on
+                // for this chat only (same as saying "<bot name> off/on").
+                if (!isDev) {
+                    return reply("🤖 The AI assistant is developers-only. The public chatbot (Chat Bot Mode in *" + prefix + "setting*) answers everyone when enabled.");
+                }
+                const disabledChats = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
+                const isOffHere = disabledChats.includes(from);
+                if (!action || action === "status") {
+                    return reply("🤖 *AI Assistant in this chat:* " + (isOffHere ? "❌ Disabled" : "✅ Enabled") +
+                        "\nSay *<bot name> off* / *<bot name> on*, or *" + prefix + "assistant off* / *on*.");
+                }
+                if (!["on", "off", "enable", "disable"].includes(action)) {
+                    return reply("🤖 Usage: *" + prefix + "assistant on*, *off*, or *status*");
+                }
+                const turnOnPrivate = action === "on" || action === "enable";
+                const updatedDisabled = turnOnPrivate
+                    ? disabledChats.filter((chatId) => chatId !== from)
+                    : (isOffHere ? disabledChats : [...disabledChats, from]);
+                await ymd_db.input(tableName, "ASSISTANT_DISABLED_CHATS", updatedDisabled);
+                config.ASSISTANT_DISABLED_CHATS = updatedDisabled;
+                return reply(turnOnPrivate
+                    ? "🤖 *AI Assistant enabled in this chat ✅*"
+                    : "🤖 *AI Assistant disabled in this chat ❌* Say *<bot name> on* to enable it again.");
+            }
             const enabledGroups = Array.isArray(config.ASSISTANT_GROUPS) ? config.ASSISTANT_GROUPS : [];
-            const isEnabledHere = enabledGroups.includes(from);
+            const isEnabledHere = enabledGroups.includes(from) && !(Array.isArray(config.ASSISTANT_DISABLED_CHATS) && config.ASSISTANT_DISABLED_CHATS.includes(from));
 
             const onlyMe = config.ASSISTANT_ONLY_ME && typeof config.ASSISTANT_ONLY_ME === "object" ? config.ASSISTANT_ONLY_ME : {};
             if (action === "onlyme" || action === "everyone") {
@@ -571,6 +599,12 @@ cmd(
                 : enabledGroups.filter((groupId) => groupId !== from);
             await ymd_db.input(tableName, "ASSISTANT_GROUPS", updated);
             config.ASSISTANT_GROUPS = updated;
+            const disabledChatsNow = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
+            const updatedDisabledNow = turnOn
+                ? disabledChatsNow.filter((chatId) => chatId !== from)
+                : (disabledChatsNow.includes(from) ? disabledChatsNow : [...disabledChatsNow, from]);
+            await ymd_db.input(tableName, "ASSISTANT_DISABLED_CHATS", updatedDisabledNow);
+            config.ASSISTANT_DISABLED_CHATS = updatedDisabledNow;
             return reply(turnOn
                 ? "🤖 *AI Assistant enabled in this group ✅*\nDevelopers can mention me or start a message with my name — for example, ask me to play a song, list members, or tag everyone."
                 : "🤖 *AI Assistant disabled in this group ❌*\nI will not respond to assistant requests here until an admin enables it again.");
@@ -2453,6 +2487,10 @@ async function getCustomMsg(key) {
 }
 async function setCustomMsg(key, val) {
     await ymd_db.input(tableName, key, val);
+    // index.js welcome/goodbye reads config[CUSTOM_*]; update it now so
+    // the new message applies immediately, not after a restart.
+    if (val) config[key] = val;
+    else delete config[key];
 }
 
 cmd(
