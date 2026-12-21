@@ -1,5 +1,6 @@
 const { Octokit } = require("@octokit/rest");
 const config = require("../config");
+const { normalizePrefix } = require("./prefix");
 let inputConfig = {
   ANTI_LINK: [],
   ANTI_BOT: [],
@@ -64,15 +65,14 @@ let inputConfig = {
   SONG_DETAILS_MESSAGE: "default",
   VIDEO_DETAILS_MESSAGE: "default",
   TWITTER_DETAILS_MESSAGE: "default",
-  ANTI_MENTION: "false",
-  ANTI_MENTION_MESSAGE: "",
   ANTI_GROUP_MENTION: [],
   ANTI_GROUP_MENTION_ACTION: "delete",
   STATUS_MENTION_ACTION: "delete",
   STATUS_MENTION_BLOCK: [],
   GOODBYE_MESSAGE: [],
   ASSISTANT_GROUPS: [],
-  ASSISTANT_ONLY_ME: {}
+  ASSISTANT_ONLY_ME: {},
+  ASSISTANT_DISABLED_CHATS: []
 };
 
 class GitHubUserData {
@@ -253,7 +253,7 @@ class GitHubUserData {
     config.ANTI_BAD_ACTION = get.ANTI_BAD_ACTION || "delete";
     config.ANTI_CALL_ACTION = get.ANTI_CALL_ACTION || "block";
     config.ANTI_DELETE = get.ANTI_DELETE || "false";
-    config.PREFIX = get.PREFIX || ".";
+    config.PREFIX = normalizePrefix(get.PREFIX);
     config.AUTO_REACT = get.AUTO_REACT || "false";
     config.AUTO_BLOACK = get.AUTO_BLOACK || "false";
     config.AUTO_READ_MESSAGE = get.AUTO_READ_MESSAGE || "false";
@@ -303,8 +303,6 @@ class GitHubUserData {
     config.SONG_DETAILS_MESSAGE = get.SONG_DETAILS_MESSAGE || "default",
 config.VIDEO_DETAILS_MESSAGE = get.VIDEO_DETAILS_MESSAGE || "default",
 config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
-    config.ANTI_MENTION = get.ANTI_MENTION || "false";
-    config.ANTI_MENTION_MESSAGE = get.ANTI_MENTION_MESSAGE || "";
     config.ANTI_GROUP_MENTION = get.ANTI_GROUP_MENTION || [];
     config.ANTI_GROUP_MENTION_ACTION = get.ANTI_GROUP_MENTION_ACTION || "delete";
     config.STATUS_MENTION_ACTION = get.STATUS_MENTION_ACTION || "delete";
@@ -313,6 +311,7 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
     config.WELCOME_MESSAGE = get.WELCOME_MESSAGE || [];
     config.ASSISTANT_GROUPS = Array.isArray(get.ASSISTANT_GROUPS) ? get.ASSISTANT_GROUPS : [];
     config.ASSISTANT_ONLY_ME = get.ASSISTANT_ONLY_ME && typeof get.ASSISTANT_ONLY_ME === 'object' && !Array.isArray(get.ASSISTANT_ONLY_ME) ? get.ASSISTANT_ONLY_ME : {};
+    config.ASSISTANT_DISABLED_CHATS = Array.isArray(get.ASSISTANT_DISABLED_CHATS) ? get.ASSISTANT_DISABLED_CHATS : [];
 
     // Restore any per-group custom welcome/goodbye messages saved by setwelcomemsg/setgoodbyemsg
     for (const [k, v] of Object.entries(get)) {

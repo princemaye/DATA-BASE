@@ -143,8 +143,11 @@ function requiresConfirmation(commandName) {
 // The assistant is developers-only. In a group it additionally only works
 // when that group has been explicitly enabled (.assistant on or the .group
 // settings menu), which stores the group JID in ASSISTANT_GROUPS.
-function isAssistantEnabledForChat({ isGroup, chatId, enabledGroups, isDev, senderNumber, onlyMeGroups } = {}) {
+function isAssistantEnabledForChat({ isGroup, chatId, enabledGroups, isDev, senderNumber, onlyMeGroups, disabledChats } = {}) {
     if (!isDev) return false;
+    // Per-chat off switch ("<bot name> off"): works in private chat and
+    // groups, persisted in ASSISTANT_DISABLED_CHATS.
+    if (Array.isArray(disabledChats) && disabledChats.includes(chatId)) return false;
     if (!isGroup) return true;
     if (!(Array.isArray(enabledGroups) && enabledGroups.includes(chatId))) return false;
     // Per-group "only reply to me" restriction: when set, only that one
@@ -207,7 +210,7 @@ const BOT_KNOWLEDGE = [
     'Only-me: "do not reply to anyone else except me" -> run assistant with "onlyme"; undo with "everyone". Per group, persists.',
     'Protection requests: "do not allow links in this group" -> run antilink with "on" (same pattern: antibad, antibot, statusmention, welcome, goodbye; arguments on/off/status, never bare, never open the menu). Anti-link deletes link messages from non-admins; bot must be group admin.',
     'Behaviour: welcome/goodbye, anti-delete, status auto-read/react, anti-call, notes/auto-replies/warnings per bot. Downloads deliver directly: song = audio, video = video at default quality. Never send a quality/format menu or ask unless asked to choose. Number menus: user replies like 1.1; prefer direct results.',
-    'Help: .menu/.allmenu list commands, .group group settings, .assistant on/off/status/onlyme, .setting/.customize bot settings, .pair pairing, .repo/.owner info. Troubleshooting: prefix, work type, bot admin, session connected. Never ask for or reveal session IDs, keys, tokens, credentials.',
+    'Help: .menu list all commands (.allmenu alias), .menu2 categorized menu, .group group settings, .assistant on/off/status/onlyme, .setting bot settings, .setname/.setlogo bot name and logo, .setownername/.setownernumber/.settimezone owner details, .prefix <symbol> changes prefix and .prefix none enables no-prefix mode (bare commands like "play faded"; .prefix always works for recovery), .pair pairing, .repo/.owner info. Troubleshooting: prefix, work type, bot admin, session connected. Never ask for or reveal session IDs, keys, tokens, credentials.',
     'Style: brief, no spam. Success reacts with a done emoji instead of a confirmation message. Text only for answers, clarification, confirmation, or failure.'
 ].join('\n');
 
