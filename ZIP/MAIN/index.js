@@ -69,9 +69,11 @@ const groupCache = new NodeCache({
 // Pending assistant confirmations for destructive commands, keyed by
 // `${chatId}:${sender}` and bound to one command + arguments for 2 minutes.
 const assistantConfirmations = new Map();
+const publicChatbotLastReply = new Map();
 
 const l = console.log;
 const { cmd, commands } = require('./command');
+const { parseCommand, displayPrefix } = require('./lib/prefix');
 
 const SESSION_NAME = config.SESSION_NAME || 'ymd_session'
 const sessionFolder = path.join(__dirname, SESSION_NAME);
@@ -801,7 +803,7 @@ const totalCmds = getTotalCommands();
 ┃➠ Status      : Online
 ┃➠ Date        : ${date}
 ┃➠ Time        : ${time}
-┃➠ Prefix      : ${config.PREFIX}
+┃➠ Prefix      : ${displayPrefix(config.PREFIX)}
 ┃➠ Total Cmds  : ${totalCmds}
 ┃➠ Language    : ${config.LANG}
 ┃➠ Mode        : ${config.WORK_TYPE}
@@ -1938,7 +1940,6 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const type = getContentType(mek.message)
             const content = JSON.stringify(mek.message);
             const from = mek.key.remoteJid;
-            const prefix = config.PREFIX || '.';
             const ownerNumber = config.OWNER_NUMBER || '123456789';
             const quoted = type == 'extendedTextMessage' && mek.message.extendedTextMessage.contextInfo != null ? mek.message.extendedTextMessage.contextInfo.quotedMessage || [] : []
             const quotedid = type === 'extendedTextMessage' && mek.message.extendedTextMessage.contextInfo ? mek.message.extendedTextMessage.contextInfo.stanzaId || null : null;
@@ -1976,10 +1977,14 @@ conn.ev.on("group-participants.update", welcomeHandler);
                      m.msg?.name || ''
             }
             
-            var isCmd = body.startsWith(prefix)
-            const command = isCmd ? body.slice(prefix.length).trim().split(' ').shift().toLowerCase() : ''
-            const args = body.trim().split(/ +/).slice(1)
-            const q = args.join(' ')
+            // Prefix parsing incl. no-prefix mode ("play faded" works when
+            // PREFIX is none; ordinary sentences never trigger commands).
+            const parsedCmd = parseCommand(body, config.PREFIX, commands);
+            const prefix = parsedCmd.prefix;
+            var isCmd = parsedCmd.isCmd
+            const command = parsedCmd.command
+            const args = isCmd ? parsedCmd.args : body.trim().split(/ +/).slice(1)
+            const q = isCmd ? parsedCmd.q : args.join(' ')
             const quotedText = m?.quoted?.msg || null;
             const isGroup = from.endsWith('@g.us');
             const isPrivate = !isGroup
@@ -2356,6 +2361,48 @@ conn.ev.on("group-participants.update", welcomeHandler);
                 .join('|');
             const assistantTrigger = new RegExp(`^(?:${escapedAssistantAliases})(?:$|[\\s,:!?])`, 'i');
             const assistantMentionedBot = m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2);
+            // Name toggle: a developer saying "<bot name> off" disables the
+            // assistant in THIS chat (private or group); "<bot name> on"
+            // enables it again. Persisted per chat, survives restarts.
+            const assistantToggleMatch = String(body || '').trim().match(
+                new RegExp(`^(?:${escapedAssistantAliases}|assistant)[\\s,:!?]+(on|off|enable|disable)[.!]?$`, 'i')
+            );
+            if (assistantEnabled && assistantToggleMatch && isDev && !isMe && !isCmd) {
+                const turnOn = /^(on|enable)$/i.test(assistantToggleMatch[1]);
+                try {
+                    const disabledChats = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
+                    const enabledGroupsNow = Array.isArray(config.ASSISTANT_GROUPS) ? config.ASSISTANT_GROUPS : [];
+                    if (turnOn) {
+                        const updatedDisabled = disabledChats.filter((chatId) => chatId !== from);
+                        if (updatedDisabled.length !== disabledChats.length) {
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_DISABLED_CHATS', updatedDisabled);
+                            config.ASSISTANT_DISABLED_CHATS = updatedDisabled;
+                        }
+                        if (isGroup && !enabledGroupsNow.includes(from)) {
+                            const updatedGroups = [...enabledGroupsNow, from];
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_GROUPS', updatedGroups);
+                            config.ASSISTANT_GROUPS = updatedGroups;
+                        }
+                        await reply(`🤖 *Assistant ON in this chat ✅*\nCall me by name and ask me to do something. Say *${assistantBotName} off* to disable me here.`);
+                    } else {
+                        if (!disabledChats.includes(from)) {
+                            const updatedDisabled = [...disabledChats, from];
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_DISABLED_CHATS', updatedDisabled);
+                            config.ASSISTANT_DISABLED_CHATS = updatedDisabled;
+                        }
+                        if (isGroup && enabledGroupsNow.includes(from)) {
+                            const updatedGroups = enabledGroupsNow.filter((groupId) => groupId !== from);
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_GROUPS', updatedGroups);
+                            config.ASSISTANT_GROUPS = updatedGroups;
+                        }
+                        await reply(`🤖 *Assistant OFF in this chat ❌*\nI will not respond as assistant here. Say *${assistantBotName} on* to enable me again.`);
+                    }
+                } catch (toggleError) {
+                    console.error('[ASSISTANT_TOGGLE]', toggleError?.message || toggleError);
+                    await reply('❌ Could not save the assistant setting, try again.');
+                }
+                return;
+            }
             const assistantState = getConversationState(from);
             const stateIsFresh = assistantState?.lastAt && Date.now() - assistantState.lastAt < 10 * 60 * 1000;
             const isReplyToAssistant = Boolean(quotedid && assistantState?.lastMessageId === quotedid);
@@ -2369,7 +2416,8 @@ conn.ev.on("group-participants.update", welcomeHandler);
                 enabledGroups: config.ASSISTANT_GROUPS,
                 isDev,
                 senderNumber,
-                onlyMeGroups: config.ASSISTANT_ONLY_ME
+                onlyMeGroups: config.ASSISTANT_ONLY_ME,
+                disabledChats: config.ASSISTANT_DISABLED_CHATS
             });
             const pendingAssistantConfirmation = assistantConfirmations.get(`${from}:${sender}`);
             const isConfirmationReply = Boolean(pendingAssistantConfirmation)
@@ -2630,53 +2678,20 @@ conn.ev.on("group-participants.update", welcomeHandler);
             if(config?.AUTO_TYPING === "true"){
             await conn.sendPresenceUpdate("composing", from);
             }
-// Anti-mention auto-reply
-const mentionedBot = m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2);
-
-if(config?.ANTI_MENTION === 'true' && isGroup && !isMe && !isCmd && mentionedBot) {
-    try {
-        const mentionMsg = config.ANTI_MENTION_MESSAGE || "Hey! I noticed you mentioned me. How can I help you? 🤖";
-        
-        // Auto-detect media type from URL extension
-        const isUrl = mentionMsg.startsWith("https://");
-        const ext = isUrl ? mentionMsg.split('.').pop().toLowerCase() : "";
-        const isAudio = ["mp3", "ogg", "wav", "m4a"].includes(ext);
-        const isVideo = ["mp4", "webm", "mkv", "avi"].includes(ext);
-        const isSticker = ext === "webp";
-        const isImage = ["jpg", "jpeg", "png", "gif"].includes(ext);
-        
-        if (isUrl && isAudio) {
-            await conn.sendMessage(from, { 
-                audio: { url: mentionMsg },
-                mimetype: 'audio/mp4',
-                ptt: true
-            }, { quoted: mek });
-        } else if (isUrl && isVideo) {
-            await conn.sendMessage(from, { 
-                video: { url: mentionMsg },
-                mimetype: 'video/mp4'
-            }, { quoted: mek });
-        } else if (isUrl && isSticker) {
-            await conn.sendMessage(from, { 
-                sticker: { url: mentionMsg }
-            }, { quoted: mek });
-        } else if (isUrl && isImage) {
-            await conn.sendMessage(from, { 
-                image: { url: mentionMsg },
-                mentions: [sender]
-            }, { quoted: mek });
-        } else {
-            await conn.sendMessage(from, { 
-                text: mentionMsg,
-                mentions: [sender]
-            }, { quoted: mek });
-        }
-    } catch (e) {
-        console.log("[ANTI-MENTION ERROR]", e.message);
-    }
-}
-
-if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2))) {
+// Public chatbot (Chat Bot Mode in .setting): EVERY user can ask
+// questions when AI_MODE is on. Private chat: just type a question.
+// Groups: mention the bot or start with its name (avoids replying to
+// every group message). Developer assistant above takes precedence.
+const publicChatbotMentioned = m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2);
+const publicChatbotNameTrigger = typeof assistantTrigger !== 'undefined' && assistantTrigger.test(String(body || ''));
+const publicChatbotWorkTypeOk = !(config?.WORK_TYPE === 'private' && !isOwners)
+    && !(config?.WORK_TYPE === 'only_group' && !isGroup && !isOwners)
+    && !(config?.WORK_TYPE === 'inbox' && isGroup && !isOwners);
+const publicChatbotText = String(body || '').replace(/@\d{5,}/g, '').trim();
+if (config?.AI_MODE === 'true' && !isMe && !isCmd && publicChatbotWorkTypeOk
+    && publicChatbotText.length >= 2 && publicChatbotText.length <= 1000
+    && !/^\d+(\.\d+)?$/.test(publicChatbotText)
+    && (isPrivate || publicChatbotMentioned || publicChatbotNameTrigger)) {
     try {
         // Don't process empty messages
         if (!body || body.trim().length === 0) {
@@ -2685,9 +2700,18 @@ if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(bo
         
         //console.log("🤖 AI Request:", body);
         
-        // Encode the query for URL
-        const encodedQuery = encodeURIComponent(body);
-        const ai = await axios.get(`https://api.princetechn.com/api/ai/ai?apikey=${encodeURIComponent(PRINCE_API_KEY)}&q=${encodedQuery}`, {
+        // Rate limit: one chatbot reply per user every 8 seconds.
+        const chatbotRateKey = `${from}:${sender}`;
+        const chatbotNow = Date.now();
+        if (chatbotNow - (publicChatbotLastReply.get(chatbotRateKey) || 0) < 8000) return;
+        publicChatbotLastReply.set(chatbotRateKey, chatbotNow);
+        if (publicChatbotLastReply.size > 500) publicChatbotLastReply.clear();
+
+        const chatbotQuestion = publicChatbotText
+            .replace(typeof assistantTrigger !== 'undefined' ? assistantTrigger : /$^/, '')
+            .trim() || publicChatbotText;
+        const encodedQuery = encodeURIComponent(`${chatbotQuestion}\n(Answer briefly, in the same language as the question.)`);
+        const ai = await axios.get(`https://api.princetechn.com/api/ai/ai?apikey=${PRINCE_API_KEY}&q=${encodedQuery}`, {
             timeout: 60000,
             validateStatus: () => true
         });
@@ -2734,7 +2758,7 @@ if(config?.AI_MODE === 'true' && !isMe && !isCmd && (m?.mentionUser?.includes(bo
             
             // Ensure it's a string and not empty
             if (responseText && responseText.trim()) {
-                await reply(responseText);
+                await reply(String(responseText).slice(0, 3500));
             } else {
                 //console.log("AI response was empty after processing");
                 await reply("🤖 AI responded with an empty message.");
@@ -3181,7 +3205,7 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 }
             //==================================plugin map================================
             const events = require('./command')
-            const cmdName = isCmd ? body.slice(prefix.length).trim().split(/\s+/)[0].toLowerCase() : false;
+            const cmdName = isCmd ? command : false;
             if (isCmd) {
                 const cmd = events.commands.find((cmd) => cmd.pattern === (cmdName)) || events.commands.find((cmd) => cmd.alias && cmd.alias.includes(cmdName))
                 if (cmd) {
