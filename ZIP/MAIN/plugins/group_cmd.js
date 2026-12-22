@@ -536,29 +536,38 @@ cmd(
         try {
             const action = String(q || "").trim().toLowerCase();
             if (!isGroup) {
-                // Private chat: developer can switch the assistant off/on
-                // for this chat only (same as saying "<bot name> off/on").
+                // Private chat: OFF by default. A developer opts this chat
+                // in with "<bot name> on" / .assistant on (stored in
+                // ASSISTANT_PRIVATE_CHATS); off removes it again.
                 if (!isDev) {
                     return reply("🤖 The AI assistant is developers-only. The public chatbot (Chat Bot Mode in *" + prefix + "setting*) answers everyone when enabled.");
                 }
                 const disabledChats = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
-                const isOffHere = disabledChats.includes(from);
+                const enabledPrivateChats = Array.isArray(config.ASSISTANT_PRIVATE_CHATS) ? config.ASSISTANT_PRIVATE_CHATS : [];
+                const isOnHere = enabledPrivateChats.includes(from) && !disabledChats.includes(from);
                 if (!action || action === "status") {
-                    return reply("🤖 *AI Assistant in this chat:* " + (isOffHere ? "❌ Disabled" : "✅ Enabled") +
-                        "\nSay *<bot name> off* / *<bot name> on*, or *" + prefix + "assistant off* / *on*.");
+                    return reply("🤖 *AI Assistant in this chat:* " + (isOnHere ? "✅ Enabled" : "❌ Disabled (off by default in private chats)") +
+                        "\nSay *<bot name> on* / *<bot name> off*, or *" + prefix + "assistant on* / *off*.");
                 }
                 if (!["on", "off", "enable", "disable"].includes(action)) {
                     return reply("🤖 Usage: *" + prefix + "assistant on*, *off*, or *status*");
                 }
                 const turnOnPrivate = action === "on" || action === "enable";
+                const updatedPrivate = turnOnPrivate
+                    ? (enabledPrivateChats.includes(from) ? enabledPrivateChats : [...enabledPrivateChats, from])
+                    : enabledPrivateChats.filter((chatId) => chatId !== from);
+                await ymd_db.input(tableName, "ASSISTANT_PRIVATE_CHATS", updatedPrivate);
+                config.ASSISTANT_PRIVATE_CHATS = updatedPrivate;
                 const updatedDisabled = turnOnPrivate
                     ? disabledChats.filter((chatId) => chatId !== from)
-                    : (isOffHere ? disabledChats : [...disabledChats, from]);
+                    : (disabledChats.includes(from) ? disabledChats : [...disabledChats, from]);
                 await ymd_db.input(tableName, "ASSISTANT_DISABLED_CHATS", updatedDisabled);
                 config.ASSISTANT_DISABLED_CHATS = updatedDisabled;
-                return reply(turnOnPrivate
-                    ? "🤖 *AI Assistant enabled in this chat ✅*"
-                    : "🤖 *AI Assistant disabled in this chat ❌* Say *<bot name> on* to enable it again.");
+                // Quiet confirmation: ✅ reaction only, no text message.
+                try { await m.react("✅"); } catch (_) {
+                    await conn.sendMessage(from, { react: { text: "✅", key: mek.key } });
+                }
+                return;
             }
             const enabledGroups = Array.isArray(config.ASSISTANT_GROUPS) ? config.ASSISTANT_GROUPS : [];
             const isEnabledHere = enabledGroups.includes(from) && !(Array.isArray(config.ASSISTANT_DISABLED_CHATS) && config.ASSISTANT_DISABLED_CHATS.includes(from));
@@ -591,23 +600,24 @@ cmd(
             if (!isAdmins && !isOwners && !isDev) return reply(needAdmin);
 
             const turnOn = action === "on" || action === "enable";
-            if (turnOn === isEnabledHere) {
-                return reply("🤖 The AI assistant is already " + (turnOn ? "enabled ✅" : "disabled ❌") + " in this group.");
+            if (turnOn !== isEnabledHere) {
+                const updated = turnOn
+                    ? (enabledGroups.includes(from) ? enabledGroups : [...enabledGroups, from])
+                    : enabledGroups.filter((groupId) => groupId !== from);
+                await ymd_db.input(tableName, "ASSISTANT_GROUPS", updated);
+                config.ASSISTANT_GROUPS = updated;
+                const disabledChatsNow = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
+                const updatedDisabledNow = turnOn
+                    ? disabledChatsNow.filter((chatId) => chatId !== from)
+                    : (disabledChatsNow.includes(from) ? disabledChatsNow : [...disabledChatsNow, from]);
+                await ymd_db.input(tableName, "ASSISTANT_DISABLED_CHATS", updatedDisabledNow);
+                config.ASSISTANT_DISABLED_CHATS = updatedDisabledNow;
             }
-            const updated = turnOn
-                ? [...enabledGroups, from]
-                : enabledGroups.filter((groupId) => groupId !== from);
-            await ymd_db.input(tableName, "ASSISTANT_GROUPS", updated);
-            config.ASSISTANT_GROUPS = updated;
-            const disabledChatsNow = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
-            const updatedDisabledNow = turnOn
-                ? disabledChatsNow.filter((chatId) => chatId !== from)
-                : (disabledChatsNow.includes(from) ? disabledChatsNow : [...disabledChatsNow, from]);
-            await ymd_db.input(tableName, "ASSISTANT_DISABLED_CHATS", updatedDisabledNow);
-            config.ASSISTANT_DISABLED_CHATS = updatedDisabledNow;
-            return reply(turnOn
-                ? "🤖 *AI Assistant enabled in this group ✅*\nDevelopers can mention me or start a message with my name — for example, ask me to play a song, list members, or tag everyone."
-                : "🤖 *AI Assistant disabled in this group ❌*\nI will not respond to assistant requests here until an admin enables it again.");
+            // Quiet confirmation: ✅ reaction only, no text message.
+            try { await m.react("✅"); } catch (_) {
+                await conn.sendMessage(from, { react: { text: "✅", key: mek.key } });
+            }
+            return;
         } catch (e) {
             console.log(e);
             await reply(errorMg, "❌");

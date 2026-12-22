@@ -50,6 +50,7 @@ const tableName = dbData.tableName;
 const key = dbData.key;
 const { storenumrepdata } = require("../lib/numreply-db");
 const { validatePrefix, normalizePrefix, displayPrefix } = require("../lib/prefix");
+const updateState = require("../lib/update-state");
 
 const VV_MEDIA_TYPES = {
     imageMessage: "image",
@@ -1019,8 +1020,10 @@ cmd(
                 const check = validatePrefix(data);
                 if (!check.ok)
                     return reply(
-                        "⚠️ Prefix must be 1-3 symbols (e.g. , or !!) or none.\n" +
-                        `Example: ${config.PREFIX}prefix ,  |  ${config.PREFIX}prefix none`,
+                        check.error === "reserved"
+                            ? "⛔ You cannot use ] as prefix.\nIt is reserved for developers."
+                            : "⚠️ Prefix must be 1-3 characters or none. Letters, numbers 0-9 and special characters are allowed (e.g. x, 9, !!).\n" +
+                              `Example: ${config.PREFIX}prefix x  |  ${config.PREFIX}prefix none`,
                     );
                 data = check.value;
             } else if (setting === "LOGO") {
@@ -2219,31 +2222,79 @@ cmd(
     {
         pattern: "update",
         react: "🔁",
-        desc: "To Update Bot",
+        desc: "Update bot (skips if already on latest commit; .update force to redo)",
         category: "owner",
+        use: "update [force]",
         filename: __filename,
     },
-    async (conn, mek, m, { from, reply, isOwners, userName, repoName }) => {
+    async (conn, mek, m, { from, reply, isOwners, userName, repoName, q }) => {
         try {
             if (!isOwners) return await reply(ownerMg);
 
-            const data = await fetchJson(
-                `https://raw.githubusercontent.com/${userName}/${repoName}/refs/heads/main/BOT-DATA/data.json`,
-            );
-            if (
-                !dbData.AUTO_UPDATE &&
-                dbData.VERSION === data?.releaseVersion
-            ) {
-                reply(latestHave);
-                return;
+            const force = /^(force|f)$/i.test((q || "").trim());
+            const rootPath = path.resolve(__dirname, "..");
+
+            // Latest commit + release version from the update repo.
+            const [latestCommit, releaseVersion] = await Promise.all([
+                updateState.fetchLatestCommit(userName, repoName),
+                updateState.fetchReleaseVersion(userName, repoName),
+            ]);
+            const latest = {
+                commit: latestCommit?.commit || null,
+                version: releaseVersion || null,
+            };
+
+            if (!latest.commit && !latest.version) {
+                return await reply(
+                    "❌ *Update check failed*\n\n" +
+                    "Could not reach the update server.\n" +
+                    "Nothing was changed. Try again later.",
+                );
             }
 
-            const msg = await conn.sendMessage(from, { text: "🧹 Cleaning old files..." },
-                { quoted: mek },
-            );
+            // Installed commit: local state file first, then the copy
+            // mirrored in the database config.
+            let saved = updateState.readState(rootPath);
+            if (!saved?.commit && config.UPDATE_COMMIT) {
+                saved = {
+                    commit: config.UPDATE_COMMIT,
+                    version: saved?.version || null,
+                    updatedAt: config.UPDATE_DATE || saved?.updatedAt || null,
+                };
+            }
+
+            const decision = updateState.decideUpdate(saved, latest, force);
+            if (decision.action === "up-to-date") {
+                const when = saved?.updatedAt
+                    ? `\n📅 Updated: ${String(saved.updatedAt).slice(0, 10)}`
+                    : "";
+                return await reply(
+                    "✅ *Already up to date*\n\n" +
+                    `🔖 Commit: ${updateState.shortSha(latest.commit || saved?.commit)}\n` +
+                    `📦 Version: ${latest.version || saved?.version || dbData.VERSION || "?"}` +
+                    when +
+                    "\n\nNo new update. Use *.update force* to reinstall anyway.",
+                );
+            }
+
+            // Remember what we are about to install. On the next startup
+            // (after the loader re-downloads core files) this is promoted
+            // to the saved state and mirrored to the database.
+            try {
+                updateState.writePending(latest, rootPath);
+            } catch (e) {
+                console.log("update pending save failed:", e?.message);
+            }
+
+            const msg = await conn.sendMessage(from, {
+                text:
+                    "🔁 *Updating bot...*\n\n" +
+                    `🔖 ${updateState.shortSha(saved?.commit)} ➜ ${updateState.shortSha(latest.commit)}\n` +
+                    `📦 Version: ${latest.version || "?"}\n\n` +
+                    "🧹 Cleaning old files...",
+            }, { quoted: mek });
 
             // Helper to remove folders or files from root
-            const rootPath = path.resolve(__dirname, ".."); // go one level up from plugins/
 
             const removeDir = async (relative, label) => {
                 const fullPath = path.join(rootPath, relative);
@@ -2470,9 +2521,16 @@ cmd(
             }
             const check = validatePrefix(input);
             if (!check.ok) {
+                if (check.error === "reserved") {
+                    return reply(
+                        "⛔ You cannot use ] as prefix.\n" +
+                        "It is reserved for developers.",
+                    );
+                }
                 return reply(
-                    "⚠️ Prefix must be 1-3 symbols or none.\n" +
-                    `Example: ${prefix}prefix ,  |  ${prefix}prefix none`,
+                    "⚠️ Prefix must be 1-3 characters or none.\n" +
+                    "Letters, numbers 0-9 and special characters are allowed.\n" +
+                    `Example: ${prefix}prefix x  |  ${prefix}prefix 9  |  ${prefix}prefix !  |  ${prefix}prefix none`,
                 );
             }
             await ymd_db.input(tableName, "PREFIX", check.value);
