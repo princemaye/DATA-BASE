@@ -1,6 +1,8 @@
 // Command prefix handling, including no-prefix mode.
 //
-// Stored value: a 1-3 character prefix, or the sentinel "none" for
+// Stored value: a 1-3 character prefix (letters, numbers 0-9 or
+// special characters, except "]" which is reserved for developers),
+// or the sentinel "none" for
 // no-prefix mode. In memory config.PREFIX holds "" for no-prefix mode so
 // menus/usage strings render bare command names.
 
@@ -36,7 +38,11 @@ function validatePrefix(input) {
     if (isNoPrefix(raw)) return { ok: true, value: NO_PREFIX };
     if (raw.length > 3) return { ok: false, error: "too-long" };
     if (/\s/.test(raw)) return { ok: false, error: "space" };
-    if (/[a-zA-Z0-9]/.test(raw)) return { ok: false, error: "alphanumeric" };
+    // "]" starts the developer eval system in index.js, so it can never
+    // be a command prefix.
+    if (raw.includes("]")) return { ok: false, error: "reserved" };
+    // Letters, numbers 0-9 and special characters are all allowed
+    // (e.g. "x", "9", "!", "#!", "a1").
     return { ok: true, value: raw };
 }
 

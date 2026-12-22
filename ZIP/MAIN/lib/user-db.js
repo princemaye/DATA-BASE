@@ -72,7 +72,8 @@ let inputConfig = {
   GOODBYE_MESSAGE: [],
   ASSISTANT_GROUPS: [],
   ASSISTANT_ONLY_ME: {},
-  ASSISTANT_DISABLED_CHATS: []
+  ASSISTANT_DISABLED_CHATS: [],
+  ASSISTANT_PRIVATE_CHATS: []
 };
 
 class GitHubUserData {
@@ -312,6 +313,9 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
     config.ASSISTANT_GROUPS = Array.isArray(get.ASSISTANT_GROUPS) ? get.ASSISTANT_GROUPS : [];
     config.ASSISTANT_ONLY_ME = get.ASSISTANT_ONLY_ME && typeof get.ASSISTANT_ONLY_ME === 'object' && !Array.isArray(get.ASSISTANT_ONLY_ME) ? get.ASSISTANT_ONLY_ME : {};
     config.ASSISTANT_DISABLED_CHATS = Array.isArray(get.ASSISTANT_DISABLED_CHATS) ? get.ASSISTANT_DISABLED_CHATS : [];
+    config.ASSISTANT_PRIVATE_CHATS = Array.isArray(get.ASSISTANT_PRIVATE_CHATS) ? get.ASSISTANT_PRIVATE_CHATS : [];
+    config.UPDATE_COMMIT = get.UPDATE_COMMIT || "";
+    config.UPDATE_DATE = get.UPDATE_DATE || "";
 
     // Restore any per-group custom welcome/goodbye messages saved by setwelcomemsg/setgoodbyemsg
     for (const [k, v] of Object.entries(get)) {

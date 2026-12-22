@@ -140,15 +140,18 @@ function requiresConfirmation(commandName) {
     return CONFIRMATION_COMMANDS.has(String(commandName || '').toLowerCase());
 }
 
-// The assistant is developers-only. In a group it additionally only works
-// when that group has been explicitly enabled (.assistant on or the .group
-// settings menu), which stores the group JID in ASSISTANT_GROUPS.
-function isAssistantEnabledForChat({ isGroup, chatId, enabledGroups, isDev, senderNumber, onlyMeGroups, disabledChats } = {}) {
+// The assistant is developers-only and opt-in everywhere. In a group it
+// only works when that group has been explicitly enabled (.assistant on or
+// the .group settings menu), which stores the group JID in
+// ASSISTANT_GROUPS. Private chats are OFF by default too: a developer must
+// say "<bot name> on" (or .assistant on) in that chat, which stores the
+// chat JID in ASSISTANT_PRIVATE_CHATS, before the assistant answers there.
+function isAssistantEnabledForChat({ isGroup, chatId, enabledGroups, enabledPrivateChats, isDev, senderNumber, onlyMeGroups, disabledChats } = {}) {
     if (!isDev) return false;
     // Per-chat off switch ("<bot name> off"): works in private chat and
     // groups, persisted in ASSISTANT_DISABLED_CHATS.
     if (Array.isArray(disabledChats) && disabledChats.includes(chatId)) return false;
-    if (!isGroup) return true;
+    if (!isGroup) return Array.isArray(enabledPrivateChats) && enabledPrivateChats.includes(chatId);
     if (!(Array.isArray(enabledGroups) && enabledGroups.includes(chatId))) return false;
     // Per-group "only reply to me" restriction: when set, only that one
     // developer number gets responses in this group, not other developers.
@@ -205,7 +208,7 @@ function findCommandMatches(commands, query, limit = 12) {
 // guide below is only included when the message is about ] code.
 const BOT_KNOWLEDGE = [
     'PRINCE-MDX (Prince Tech): WhatsApp multi-device bot (Baileys). Prefix commands are registered by plugins; run those, never invented ones. Families: main (menu, alive, ping, pair, owner), download (play audio, video, tiktok, facebook, instagram, apk), convert (sticker, hd, removebg, qrcode), ai (ai, imagine, photoedit, translate, tts), group (kick, promote, tagall, participants, ginfo, welcome), owner (setting, sudo, warnings, vv), games, fun, logo, anime, sports, search, notes, movies.',
-    'Permissions: developer > owner/sudo > group admin > member. You are developers-only; in a group only when enabled there (.assistant on / .group menu). Handlers enforce their own permissions.',
+    'Permissions: developer > owner/sudo > group admin > member. You are developers-only and opt-in per chat: private chats are off by default until a developer says "<bot name> on" or .assistant on there; in a group only when enabled there (.assistant on / .group menu). "<bot name> off" disables you in that chat and only reacts ✅, no message. Handlers enforce their own permissions.',
     'Group protections (per group): anti-link, anti-bad-word, anti-bot, status-mention block, welcome, goodbye, AI assistant. Anti systems delete the message, then warn (kick at 3), kick, or delete only, per config. Use context group settings; do not guess.',
     'Only-me: "do not reply to anyone else except me" -> run assistant with "onlyme"; undo with "everyone". Per group, persists.',
     'Protection requests: "do not allow links in this group" -> run antilink with "on" (same pattern: antibad, antibot, statusmention, welcome, goodbye; arguments on/off/status, never bare, never open the menu). Anti-link deletes link messages from non-admins; bot must be group admin.',
@@ -252,7 +255,7 @@ function assistantSystemPrompt({ botName, commands, context, userText }) {
         'Tool results include any replies the command already sent to the chat. Do not repeat those replies verbatim; briefly confirm, summarize, or explain a failure.',
         'If a tool result says confirmation is required, ask the user to reply yes to confirm or no to cancel, and do not run anything else for that action.',
         'If a command sends an interactive number menu, tell the user the choices unless their request already clearly selects one.',
-        context?.isGroup ? `Assistant enabled in this group: ${Boolean(context.assistantEnabledInGroup)}. Group settings: ${JSON.stringify(context.groupSettings || {})}.` : 'Private chat: the assistant is always enabled here.',
+        context?.isGroup ? `Assistant enabled in this group: ${Boolean(context.assistantEnabledInGroup)}. Group settings: ${JSON.stringify(context.groupSettings || {})}.` : 'Private chat: the assistant is off by default here and only answers because a developer enabled it in this chat ("<bot name> on").',
         context?.links?.length ? `Links in the user message: ${context.links.join(', ')}` : '',
         'Respect the user permission context. Existing command handlers and the application remain the authority.',
         identity,
