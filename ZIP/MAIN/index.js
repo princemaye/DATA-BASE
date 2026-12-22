@@ -562,7 +562,7 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
     dbData.TOKEN = `ghp_${base64Decode(token)}`
     dbData.USER_NAME = user;
     dbData.REPO_NAME = "USER-DB";
-    dbData.VERSION = "4.5.0" || releaseVersion;
+    dbData.VERSION = releaseVersion || dbData.VERSION || "4.5.0";
     dbData.REPO = publicRepo;
     dbData.SUPPORT_GROUP = supportGroup;
     dbData.OFFICIAL_CHANNEL = officialChannel;
@@ -747,6 +747,40 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
 
             await ymd_db.startDB(dbData.tableName, dbData.key, client);
             console.log('⚙️ Config : 🎉 Loaded');
+
+            // Commit-aware update state: if .update just reinstalled core
+            // files, the pending commit is now installed — save it locally
+            // and mirror it to the database so the next .update can say
+            // "already up to date". Fresh deploy with no state: record the
+            // latest commit as installed. Best-effort, never blocks boot.
+            (async () => {
+                try {
+                    const updateState = require("./lib/update-state");
+                    const rootDir = __dirname;
+                    const promoted = updateState.promotePending(rootDir);
+                    if (promoted) {
+                        console.log(`🔁 Update : ✅ Installed commit ${updateState.shortSha(promoted.commit)} saved`);
+                        await updateState.mirrorToDb(ymd_db, dbData.tableName, promoted);
+                        return;
+                    }
+                    if (!updateState.readState(rootDir)?.commit && !config.UPDATE_COMMIT) {
+                        const [latestCommit, releaseVersionNow] = await Promise.all([
+                            updateState.fetchLatestCommit(userName, repoName),
+                            updateState.fetchReleaseVersion(userName, repoName),
+                        ]);
+                        if (latestCommit?.commit) {
+                            const state = updateState.writeState({
+                                commit: latestCommit.commit,
+                                version: releaseVersionNow || dbData.VERSION || null,
+                            }, rootDir);
+                            console.log(`🔁 Update : 📌 Recorded installed commit ${updateState.shortSha(state.commit)}`);
+                            await updateState.mirrorToDb(ymd_db, dbData.tableName, state);
+                        }
+                    }
+                } catch (e) {
+                    console.log("🔁 Update state save skipped:", e?.message);
+                }
+            })();
 
             console.log('🔌 Plugins      : 📦 Installing...')
             const path = require('path');
@@ -2363,7 +2397,9 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const assistantMentionedBot = m?.mentionUser?.includes(botLid) || m?.mentionUser?.includes(botNumber2);
             // Name toggle: a developer saying "<bot name> off" disables the
             // assistant in THIS chat (private or group); "<bot name> on"
-            // enables it again. Persisted per chat, survives restarts.
+            // enables it. Private chats are OFF by default (opt-in via
+            // ASSISTANT_PRIVATE_CHATS). Persisted per chat, survives
+            // restarts. Confirmation is a ✅ reaction only, no message.
             const assistantToggleMatch = String(body || '').trim().match(
                 new RegExp(`^(?:${escapedAssistantAliases}|assistant)[\\s,:!?]+(on|off|enable|disable)[.!]?$`, 'i')
             );
@@ -2372,6 +2408,7 @@ conn.ev.on("group-participants.update", welcomeHandler);
                 try {
                     const disabledChats = Array.isArray(config.ASSISTANT_DISABLED_CHATS) ? config.ASSISTANT_DISABLED_CHATS : [];
                     const enabledGroupsNow = Array.isArray(config.ASSISTANT_GROUPS) ? config.ASSISTANT_GROUPS : [];
+                    const enabledPrivateChatsNow = Array.isArray(config.ASSISTANT_PRIVATE_CHATS) ? config.ASSISTANT_PRIVATE_CHATS : [];
                     if (turnOn) {
                         const updatedDisabled = disabledChats.filter((chatId) => chatId !== from);
                         if (updatedDisabled.length !== disabledChats.length) {
@@ -2383,7 +2420,11 @@ conn.ev.on("group-participants.update", welcomeHandler);
                             await ymd_db.input(dbData.tableName, 'ASSISTANT_GROUPS', updatedGroups);
                             config.ASSISTANT_GROUPS = updatedGroups;
                         }
-                        await reply(`🤖 *Assistant ON in this chat ✅*\nCall me by name and ask me to do something. Say *${assistantBotName} off* to disable me here.`);
+                        if (!isGroup && !enabledPrivateChatsNow.includes(from)) {
+                            const updatedPrivate = [...enabledPrivateChatsNow, from];
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_PRIVATE_CHATS', updatedPrivate);
+                            config.ASSISTANT_PRIVATE_CHATS = updatedPrivate;
+                        }
                     } else {
                         if (!disabledChats.includes(from)) {
                             const updatedDisabled = [...disabledChats, from];
@@ -2395,7 +2436,15 @@ conn.ev.on("group-participants.update", welcomeHandler);
                             await ymd_db.input(dbData.tableName, 'ASSISTANT_GROUPS', updatedGroups);
                             config.ASSISTANT_GROUPS = updatedGroups;
                         }
-                        await reply(`🤖 *Assistant OFF in this chat ❌*\nI will not respond as assistant here. Say *${assistantBotName} on* to enable me again.`);
+                        if (!isGroup && enabledPrivateChatsNow.includes(from)) {
+                            const updatedPrivate = enabledPrivateChatsNow.filter((chatId) => chatId !== from);
+                            await ymd_db.input(dbData.tableName, 'ASSISTANT_PRIVATE_CHATS', updatedPrivate);
+                            config.ASSISTANT_PRIVATE_CHATS = updatedPrivate;
+                        }
+                    }
+                    // Quiet confirmation: ✅ reaction only, no text message.
+                    try { await m.react('✅'); } catch (_) {
+                        await conn.sendMessage(from, { react: { text: '✅', key: mek.key } });
                     }
                 } catch (toggleError) {
                     console.error('[ASSISTANT_TOGGLE]', toggleError?.message || toggleError);
@@ -2407,13 +2456,17 @@ conn.ev.on("group-participants.update", welcomeHandler);
             const stateIsFresh = assistantState?.lastAt && Date.now() - assistantState.lastAt < 10 * 60 * 1000;
             const isReplyToAssistant = Boolean(quotedid && assistantState?.lastMessageId === quotedid);
             const isAssistantContinuation = isPrivate && stateIsFresh && !isMe;
-            // In groups the assistant only works where an admin enabled it
-            // (.assistant on or the .group settings menu). Private chat is
-            // always enabled.
+            // The assistant is opt-in per chat: groups where an admin
+            // enabled it (.assistant on or the .group settings menu), and
+            // private chats only where a developer said "<bot name> on".
+            // Continuation/reply-to-assistant also requires this check, so
+            // a private chat that was never enabled (or was turned off)
+            // stays silent.
             const assistantEnabledInGroup = isAssistantEnabledForChat({
                 isGroup,
                 chatId: from,
                 enabledGroups: config.ASSISTANT_GROUPS,
+                enabledPrivateChats: config.ASSISTANT_PRIVATE_CHATS,
                 isDev,
                 senderNumber,
                 onlyMeGroups: config.ASSISTANT_ONLY_ME,
