@@ -129,13 +129,30 @@ async function pakidevGet(path, params = {}) {
 
 async function cinverseGet(path, params = {}) {
     if (!CINVERSE_API_KEY) throw new Error("CInverse is not configured. Set CINVERSE_API_KEY in the deployment environment.");
-    const res = await axios.get(`${CINVERSE_API}${path}`, {
-        params,
-        headers: { "X-Api-Key": CINVERSE_API_KEY },
-        timeout: 30000,
-    });
-    if (!res.data?.success) throw new Error(res.data?.message || res.data?.error || "CInverse API request failed");
-    return res.data.data;
+    // CInverse is flaky: detail often returns HTTP 502 after ~22s and
+    // sources can take ~45s, so retry transient failures with a long
+    // timeout instead of failing the whole command on the first hit.
+    let lastError;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+            const res = await axios.get(`${CINVERSE_API}${path}`, {
+                params,
+                headers: { "X-Api-Key": CINVERSE_API_KEY },
+                timeout: 90000,
+            });
+            if (!res.data?.success) throw new Error(res.data?.message || res.data?.error || "CInverse API request failed");
+            return res.data.data;
+        } catch (error) {
+            lastError = error;
+            const status = error.response?.status;
+            const transient = !status || [502, 503, 504, 429].includes(status)
+                || error.code === "ECONNABORTED" || error.code === "ETIMEDOUT";
+            movieDebugLog(`[CInverse] ${path} attempt ${attempt + 1}/4 failed: status=${status} ${error.message}`);
+            if (!transient || attempt === 3) throw error;
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    }
+    throw lastError;
 }
 
 async function cinverseSources(id, season, episode) {
@@ -149,10 +166,8 @@ function cinverseDownloadUrl(id, season, episode, quality) {
 }
 
 async function freshCinverseDownloadUrl(id, season, episode, quality) {
-    const data = await cinverseSources(id, season, episode);
-    const wanted = parseInt(String(quality).replace(/\D/g, ""), 10);
-    const available = (data?.streams || []).some(item => parseInt(item.resolution, 10) === wanted);
-    if (!available) throw new Error("CInverse no longer lists the selected resolution");
+    // The download URL is deterministic; re-checking sources here only
+    // added a slow, flaky request that could fail a valid download.
     return cinverseDownloadUrl(id, season, episode, quality);
 }
 
@@ -286,7 +301,12 @@ cmd({ pattern: "movie_go", react: "🎬", dontAddCommandList: true, filename: __
             const isTV = type === 2;
             const [coverBuf, detailEnvelope, seasonsData] = await Promise.all([
                 safeImageBuffer(cover),
-                isCInverse ? cinverseGet(`/detail/${encodeURIComponent(id)}`) : pakidevGet("/moviebox/detail", { action: "detail", id }),
+                // For movies the detail call is only cosmetic (info card)
+                // and is the flakiest CInverse endpoint, so skip it and
+                // go straight to sources. Series still need it for seasons.
+                isCInverse
+                    ? (isTV ? cinverseGet(`/detail/${encodeURIComponent(id)}`) : Promise.resolve(null))
+                    : pakidevGet("/moviebox/detail", { action: "detail", id }),
                 isCInverse ? Promise.resolve(null) : pakidevGet("/moviebox/seasons", { action: "seasons", id }),
             ]);
             const detail = isCInverse ? detailEnvelope?.subject : detailEnvelope;
@@ -323,7 +343,8 @@ cmd({ pattern: "movie_go", react: "🎬", dontAddCommandList: true, filename: __
             await storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
         } catch (e) {
             movieDebugLog("[MOVIE DETAIL ERROR]", e?.message || e);
-            reply("*An error occurred. Please try again later. ⛔️*");
+            const status = e?.response?.status ? ` (HTTP ${e.response.status})` : "";
+            reply(`*Movie server error${status}.*\n_The movie source is not responding right now. Please try again in a few minutes. ⛔️*`);
         }
     });
 
@@ -366,7 +387,8 @@ cmd({ pattern: "mv_season", react: "📺", dontAddCommandList: true, filename: _
             await storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
         } catch (e) {
             movieDebugLog("[MOVIE SEASON ERROR]", e?.message || e);
-            reply("*An error occurred. Please try again later. ⛔️*");
+            const status = e?.response?.status ? ` (HTTP ${e.response.status})` : "";
+            reply(`*Movie server error${status}.*\n_The movie source is not responding right now. Please try again in a few minutes. ⛔️*`);
         }
     });
 
@@ -406,7 +428,8 @@ cmd({ pattern: "mv_ep", react: "🎯", dontAddCommandList: true, filename: __fil
             await storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
         } catch (e) {
             movieDebugLog("[MOVIE EPISODE ERROR]", e?.message || e);
-            reply("*An error occurred. Please try again later. ⛔️*");
+            const status = e?.response?.status ? ` (HTTP ${e.response.status})` : "";
+            reply(`*Movie server error${status}.*\n_The movie source is not responding right now. Please try again in a few minutes. ⛔️*`);
         }
     });
 
