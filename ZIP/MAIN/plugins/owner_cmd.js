@@ -2591,7 +2591,7 @@ cmd(
                 return reply(
                     "✅ *No-prefix mode ON*\n\n" +
                     "Just say: play faded\n" +
-                    "Dot commands still work too.\n" +
+                    "Dot commands will not trigger.\n" +
                     "Change back: .prefix .",
                 );
             }

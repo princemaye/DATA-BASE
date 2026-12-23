@@ -62,9 +62,10 @@ function commandNameSet(commands) {
 //   name, known or not, matching previous behaviour).
 // - No-prefix mode: the first word must exactly match a registered command
 //   name/alias, so ordinary sentences never trigger commands.
-// - Recovery: a dotted registered command (e.g. ".prefix .") always works,
-//   whatever the configured prefix is, so the owner can never lock
-//   themselves out and old menu replies keep working after a change.
+// - Recovery: with a non-dot prefix, a dotted registered command always
+//   works so the owner can never lock themselves out. In no-prefix mode
+//   dotted commands do NOT trigger (none means bare only) except
+//   ".prefix" itself, so the owner can still change back.
 function parseCommand(body, configuredPrefix, commands) {
     const text = String(body || "");
     const prefix = normalizePrefix(configuredPrefix);
@@ -108,7 +109,8 @@ function parseCommand(body, configuredPrefix, commands) {
     if (trimmed.startsWith(".")) {
         const rest = trimmed.slice(1).trimStart();
         const command = (rest.split(/\s+/)[0] || "").toLowerCase();
-        if (command && names.has(command)) {
+        // Only ".prefix" recovery; other dotted commands do not trigger.
+        if (command === "prefix" && names.has(command)) {
             return finish(command, rest.slice(command.length), ".");
         }
         return notCmd;
