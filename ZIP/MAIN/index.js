@@ -795,6 +795,22 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
             });
             console.log('📦 Plugins      : ✅ Installed');
 
+            // If .restart asked for it, edit its message to "Back online".
+            (async () => {
+                try {
+                    const restartLib = require("./lib/restart");
+                    const notice = restartLib.readRestartNotice(__dirname);
+                    if (!notice) return;
+                    const secs = Math.max(1, Math.round((Date.now() - notice.at) / 1000));
+                    const text = `✅ *Back online* (${secs}s)${dbData.VERSION ? `\nVersion: ${dbData.VERSION}` : ""}`;
+                    try {
+                        await conn.sendMessage(notice.chatJid, { text, edit: notice.msgKey });
+                    } catch (_) {
+                        await conn.sendMessage(notice.chatJid, { text });
+                    }
+                } catch (_) {}
+            })();
+
             const pool = new Pool({ connectionString: dbData?.NONBUTTON_DATABASE_URL, ssl: { rejectUnauthorized: false }})
             await start_numrep_process(pool);
             

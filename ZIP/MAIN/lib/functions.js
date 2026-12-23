@@ -428,26 +428,13 @@ const formatMessage = (template, values) => {
      return template.replace(/\${(.*?)}/g, (_, key) => values[key] || '');
 };
 
-const platformAwareRestart = (delay = 1500) => {
-    const isReplit = !!(process.env.REPL_ID || process.env.REPL_SLUG);
-    
-    setTimeout(() => {
-        if (isReplit) {
-            console.log('🔄 Restarting via process.exit (Replit)...');
-            process.exit(0);
-        } else {
-            const { exec } = require('child_process');
-            const botName = require('../package.json').name || 'prince-mdx';
-            console.log(`🔄 Restarting via PM2 (${botName})...`);
-            exec(`pm2 restart ${botName}`, (error, stdout, stderr) => {
-                if (error) {
-                    console.error(`❌ PM2 restart failed: ${error.message}`);
-                    console.log('🔄 Falling back to process.exit...');
-                    process.exit(0);
-                }
-            });
-        }
-    }, delay);
+const platformAwareRestart = (delay = 800, hostName) => {
+    // Delegates to lib/restart: PM2 by pm_id, platform exit, or respawn on
+    // plain-node hosts so the bot never stays dead after .restart/.update.
+    let host = hostName;
+    if (!host) { try { host = require('./config').HOST_NAME; } catch (_) {} }
+    return require('./restart').performRestart({ hostName: host, delayMs: delay })
+        .catch((e) => { console.error('Restart failed:', e?.message); process.exit(0); });
 };
 
 module.exports = {

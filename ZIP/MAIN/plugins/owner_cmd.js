@@ -1412,19 +1412,27 @@ cmd(
         try {
             if (!isOwners) return await reply(ownerMg);
 
-            const { exec } = require("child_process");
-            await reply(restartMg);
-
-            if (
-                (dbData.HOST_NAME && dbData.HOST_NAME == "Mizta Cloud") ||
-                dbData.HOST_NAME == "nightwabot"
-            )
+            const restartLib = require("../lib/restart");
+            // Host check FIRST: one clear reply, no fake "restarting".
+            if (restartLib.isBlockedHost(dbData.HOST_NAME)) {
                 return await reply(
-                    "Since this has been deployed from Mizta Cloud, if you need to restart, please restart from the Mizta Cloud Site. ⚠️",
+                    "⚠️ This bot is on Mizta Cloud — restart it from the Mizta Cloud site.",
                 );
+            }
 
-            await reply(rsMg);
-            platformAwareRestart();
+            // One message, edited to "Back online" after the restart.
+            const msg = await conn.sendMessage(
+                from,
+                { text: "🔁 *Restarting bot...*" },
+                { quoted: mek },
+            );
+            restartLib.writeRestartNotice({
+                chatJid: from,
+                msgKey: msg.key,
+                version: dbData.VERSION || null,
+            });
+            await restartLib.gracefulClose(conn);
+            await restartLib.performRestart({ hostName: dbData.HOST_NAME });
         } catch (e) {
             await conn.sendMessage(from, {
                 react: { text: "❌", key: mek.key },
@@ -1498,12 +1506,12 @@ cmd(
             await reply(dbReset);
             await m.react("✅");
 
-            if (dbData.HOST_NAME && dbData.HOST_NAME == "Mizta Cloud")
+            if (require("../lib/restart").isBlockedHost(dbData.HOST_NAME))
                 return await reply(
-                    "Since this has been deployed from Mizta Cloud, if you need to restart, please restart from the Mizta Cloud Site. ⚠️",
+                    "⚠️ Restart the bot from the Mizta Cloud site to finish the reset.",
                 );
 
-            platformAwareRestart();
+            platformAwareRestart(800, dbData.HOST_NAME);
         } catch (e) {
             console.error(e);
             await conn.sendMessage(from, { react: { text: "❌", key: mek.key } });
