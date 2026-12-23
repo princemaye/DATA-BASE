@@ -1019,9 +1019,9 @@ cmd({
     pattern: "sticker",
     react: "🖼️",
     alias: ["s", "stic", "stik"],
-    desc: "Converts a replied image/video/gif/sticker to a sticker.",
+    desc: "Converts a replied image/video/gif/sticker to a sticker. Center-crop fills the square; --full keeps the whole frame.",
     category: "convert",
-    use: "sticker <Reply to image/video/gif/sticker>",
+    use: "sticker [--full] <Reply to image/video/gif/sticker>",
     filename: __filename
 },
 async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
@@ -1050,8 +1050,11 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
 
         const buffer = await quotedMsg.download();
         if (!buffer?.length) return reply("❌ Failed to download the media.");
-        const crop = !!(q && q.includes("--crop"));
-        const packName = (q ? q.replace("--crop", "").trim() : "") || pushname || "Sticker";
+        // Default: center-crop fills the 512x512 square, no bars.
+        // --full/--pad keeps the whole frame with transparent padding.
+        // --crop still accepted (it is now the default).
+        const crop = !(q && /--(full|pad)\b/.test(q));
+        const packName = (q ? q.replace(/--(crop|full|pad)\b/g, "").trim() : "") || pushname || "Sticker";
         const author = `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`;
 
         let stickerBuffer;

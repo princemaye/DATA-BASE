@@ -112,8 +112,11 @@ const STICKER_MAX_BYTES = 1024 * 1024; // WhatsApp animated sticker ceiling
 const STICKER_RETRY_BYTES = 950 * 1024;
 
 // Replied video/GIF -> animated sticker. Caps at 6s like V6, 512x512,
-// retries at lower fps/quality/duration while the result is too large.
-async function videoToAnimatedSticker(buffer, { pack, author, crop = false, ffmpegBin = findFfmpeg() } = {}) {
+// center-crop fills the square by default (crop:false pads the whole
+// frame), retries at lower fps/quality/duration while too large.
+// Note: animated WebP stickers carry no audio track (WhatsApp format),
+// so -an is inherent, not a choice; sound needs .saudio/.tovideo.
+async function videoToAnimatedSticker(buffer, { pack, author, crop = true, ffmpegBin = findFfmpeg() } = {}) {
     if (!buffer?.length) throw new Error('Empty media buffer');
     const attempts = [
         { fps: 12, quality: 55, seconds: 6 },
