@@ -849,24 +849,29 @@ const totalCmds = getTotalCommands();
  console.log(`📨 Sending connection message to: ${startupRecipient}`);
 
  try {
+ const botName = config.BOT_NAME && config.BOT_NAME !== "default" ? config.BOT_NAME : "PRINCE-MDX V5";
+ const cleanFooter = String(config.FOOTER || footer || "").replace(/^[^\p{L}\p{N}>*]+/u, "").trim();
+ const footerLine = cleanFooter.startsWith(">") ? cleanFooter : `> ${cleanFooter}`;
  await conn.sendMessage(
     startupRecipient,
     {
-        text: `
-╔═❖🔹 PRINCE MDX 🔹❖═╗
-┃➠ Status      : Online
-┃➠ Date        : ${date}
-┃➠ Time        : ${time}
-┃➠ Prefix      : ${displayPrefix(config.PREFIX)}
-┃➠ Total Cmds  : ${totalCmds}
-┃➠ Language    : ${config.LANG}
-┃➠ Mode        : ${config.WORK_TYPE}
-┃➠ deploy your bot here 
-┃➠ host.princetechn.com
-╚══════════════════╝
-
-${config.FOOTER || footer}
-`
+        text:
+`╭━━━━━━━━━━━━━━━━╮\n` +
+`┃  *${botName}*\n` +
+`┃  _Connected successfully_\n` +
+`╰━━━━━━━━━━━━━━━━╯\n\n` +
+`┌─❒ *connection*\n` +
+`│ *Status:* ● Online\n` +
+`│ *Version:* ${dbData.VERSION || "5.0.0"}\n` +
+`│ *Prefix:* [ ${displayPrefix(config.PREFIX)} ]\n` +
+`│ *Commands:* ${totalCmds}\n` +
+`│ *Mode:* ${config.WORK_TYPE}\n` +
+`│ *Language:* ${config.LANG}\n` +
+`│ *Date:* ${date}\n` +
+`│ *Time:* ${time}\n` +
+`└─────────────❒\n\n` +
+`Deploy: https://host.princetechn.com\n` +
+footerLine
     }
  );
 
