@@ -40,6 +40,7 @@ const fileType = require("file-type");
 const { getContentType, downloadContentFromMessage } = require('prince-baileys');
 const { Sticker, createSticker, StickerTypes } = require("wa-sticker-formatter");
 const { videoToAnimatedSticker, stickerToVideoOrImage, isAnimatedWebp, repackStickerExif } = require("../lib/sticker-convert");
+const { extractStickerAudio, sendSoundSticker, parseStickerArgs } = require("../lib/sound-sticker");
 const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, uploadToPone, uploadToCatbox} = require('../lib/functions');
 
 const { TempMail } = require("tempmail.lol");
@@ -1019,9 +1020,9 @@ cmd({
     pattern: "sticker",
     react: "🖼️",
     alias: ["s", "stic", "stik"],
-    desc: "Converts a replied image/video/gif/sticker to a sticker. Center-crop fills the square; --full keeps the whole frame.",
+    desc: "Converts a replied image/video/gif/sticker to a sticker. Video with sound becomes a sound sticker (tap to play); --nosound for silent. Center-crop fills the square; --full keeps the whole frame.",
     category: "convert",
-    use: "sticker [--full] <Reply to image/video/gif/sticker>",
+    use: "sticker [--full] [--nosound] <Reply to image/video/gif/sticker>",
     filename: __filename
 },
 async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
@@ -1053,8 +1054,10 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
         // Default: center-crop fills the 512x512 square, no bars.
         // --full/--pad keeps the whole frame with transparent padding.
         // --crop still accepted (it is now the default).
-        const crop = !(q && /--(full|pad)\b/.test(q));
-        const packName = (q ? q.replace(/--(crop|full|pad)\b/g, "").trim() : "") || pushname || "Sticker";
+        // Video with an audio track becomes a WhatsApp sound sticker
+        // by default; --nosound/--silent sends the silent sticker.
+        const { crop, sound, packName: parsedPack } = parseStickerArgs(q);
+        const packName = parsedPack || pushname || "Sticker";
         const author = `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`;
 
         let stickerBuffer;
@@ -1078,6 +1081,30 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
                 background: "transparent"
             });
             stickerBuffer = await sticker.toBuffer();
+        }
+        // Sound sticker: replied video (not GIF) with an audio track.
+        // Any failure falls back to the silent sticker below — the
+        // user never loses the sticker.
+        if (sound && isQuotedVideo && !isQuotedSticker && mime.startsWith('video/')) {
+            try {
+                const quotedSeconds = Number(quotedMsg.msg?.seconds || quotedMsg.seconds || 0);
+                const extracted = await extractStickerAudio(buffer, {
+                    ffmpegBin,
+                    seconds: quotedSeconds ? Math.min(quotedSeconds, 6) : 6,
+                });
+                if (extracted?.audio?.length) {
+                    await sendSoundSticker(conn, from, {
+                        sticker: stickerBuffer,
+                        audio: extracted.audio,
+                        seconds: extracted.seconds,
+                        waveform: extracted.waveform,
+                        quoted: mek,
+                    });
+                    return;
+                }
+            } catch (e) {
+                console.log("Sound sticker fallback to silent:", e?.message || e);
+            }
         }
         await conn.sendMessage(from, { sticker: stickerBuffer }, { quoted: mek });
     } catch (e) {

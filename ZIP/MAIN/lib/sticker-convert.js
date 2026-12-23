@@ -114,8 +114,9 @@ const STICKER_RETRY_BYTES = 950 * 1024;
 // Replied video/GIF -> animated sticker. Caps at 6s like V6, 512x512,
 // center-crop fills the square by default (crop:false pads the whole
 // frame), retries at lower fps/quality/duration while too large.
-// Note: animated WebP stickers carry no audio track (WhatsApp format),
-// so -an is inherent, not a choice; sound needs .saudio/.tovideo.
+// Note: the WebP itself carries no audio; WhatsApp sound stickers
+// link a separate Ogg/Opus upload in the message proto instead
+// (lib/sound-sticker.js), so -an here is correct.
 async function videoToAnimatedSticker(buffer, { pack, author, crop = true, ffmpegBin = findFfmpeg() } = {}) {
     if (!buffer?.length) throw new Error('Empty media buffer');
     const attempts = [

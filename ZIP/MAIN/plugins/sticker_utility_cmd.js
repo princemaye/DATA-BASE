@@ -19,8 +19,7 @@ let Sticker, StickerTypes;
 try { ({ Sticker, StickerTypes } = require('wa-sticker-formatter')); } catch (_) {}
 let QRCode;
 try { QRCode = require('qrcode'); } catch (_) {}
-let prepareWAMessageMedia;
-try { ({ prepareWAMessageMedia } = require('prince-baileys')); } catch (_) {}
+const { sendSoundSticker } = require('../lib/sound-sticker');
 
 function findFfmpeg() {
     try {
@@ -472,28 +471,20 @@ cmd({
         const ogg = await ffmpegBuffer(videoBuf, 'mp4', 'ogg', (inp, out) => [
             '-y', '-i', inp, '-t', '10', '-vn', '-c:a', 'libopus', '-b:a', '64k', '-ar', '48000', '-ac', '1', out,
         ]);
-        // Real audio-sticker message when the Baileys fork supports it.
-        if (prepareWAMessageMedia && conn.waUploadToServer && conn.relayMessage) {
-            try {
-                const preparedAudio = await prepareWAMessageMedia(
-                    { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true },
-                    { upload: conn.waUploadToServer });
-                preparedAudio.audioMessage.ptt = true;
-                preparedAudio.audioMessage.mimetype = 'audio/ogg; codecs=opus';
-                const preparedSticker = await prepareWAMessageMedia(
-                    { sticker: stickerBuffer, isAnimated: true },
-                    { upload: conn.waUploadToServer });
-                preparedSticker.stickerMessage.isAnimated = true;
-                preparedSticker.stickerMessage.audioMessage = preparedAudio.audioMessage;
-                await conn.relayMessage(from, {
-                    audioStickerMessage: { message: preparedSticker },
-                    messageContextInfo: { messageSecret: crypto.randomBytes(32) },
-                }, {});
-                await react(m, '✅');
-                return;
-            } catch (e) {
-                console.error('saudio audioSticker fallback:', e?.message || e);
-            }
+        // Real WhatsApp sound sticker (field 134 proto, patched at
+        // runtime in lib/sound-sticker.js — keithbaileys drops it
+        // otherwise and the old attempt sent an empty message).
+        try {
+            await sendSoundSticker(conn, from, {
+                sticker: stickerBuffer,
+                audio: ogg,
+                seconds: 10,
+                quoted: mek,
+            });
+            await react(m, '✅');
+            return;
+        } catch (e) {
+            console.error('saudio sound-sticker fallback:', e?.message || e);
         }
         await conn.sendMessage(from, { sticker: stickerBuffer }, { quoted: mek });
         await conn.sendMessage(from, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: mek });
