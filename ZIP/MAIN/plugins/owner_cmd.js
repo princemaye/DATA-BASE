@@ -3380,6 +3380,69 @@ chatManageCmd({
     action: () => ({ method: "__chatModifyOnly", args: () => [], mod: () => ({ mute: null }) }),
 });
 
+// ── Chat theme (ported from V6 Testm Cmds/Owner.js) ──────────────
+// Colour + doodle theme for everyone in the chat: preset themes,
+// solid colours, scheme ids, clear. Owner-only, ✅ reaction only on
+// success; help/list/invalid get a compact reply. Optional target
+// group by JID or invite link, like V6.
+const chatTheme = require("../lib/chat-theme");
+
+cmd(
+    {
+        pattern: "theme",
+        alias: ["settheme", "chattheme"],
+        desc: "Set or clear the chat theme",
+        category: "owner",
+        use: ".theme pink",
+        react: "🎨",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, q, reply, prefix, isOwners, isGroup, isBotAdmins, groupMetadata }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const p = prefix || ".";
+
+            const target = chatTheme.extractThemeTarget(q);
+            let targetJid = target.targetJid || from;
+            if (target.inviteCode) {
+                try {
+                    if (typeof conn.groupGetInviteInfo !== "function") throw new Error("groupGetInviteInfo unavailable");
+                    const info = await conn.groupGetInviteInfo(target.inviteCode);
+                    if (!info || !info.id) throw new Error("no group id in invite info");
+                    targetJid = info.id;
+                } catch (_) {
+                    try { await m.react("❌"); } catch (_) {}
+                    return reply("❌ That group link didn't work. Check it and try again.");
+                }
+            }
+
+            const presets = chatTheme.getChatThemePresets();
+            const parsed = chatTheme.parseThemeArgs(target.text, presets);
+            if (parsed.kind === "help") return reply(chatTheme.themeHelp(p));
+            if (parsed.kind === "list") return reply(chatTheme.themeList(p, presets));
+            if (parsed.kind === "invalid") {
+                return reply(parsed.reason === "unknown-preset"
+                    ? `❌ Unknown theme. Use \`${p}theme list\` to see them.`
+                    : chatTheme.themeHelp(p));
+            }
+
+            if (!chatTheme.hasNativeThemeMethod(conn, parsed)
+                && targetJid === from
+                && chatTheme.themeGroupBlocked({ isGroup, isBotAdmin: isBotAdmins, groupMetadata })) {
+                try { await m.react("❌"); } catch (_) {}
+                return reply(chatTheme.themeBlockedMessage());
+            }
+
+            await chatTheme.sendChatTheme(conn, targetJid, parsed);
+            await reactDone(conn, mek, m);
+        } catch (e) {
+            console.log("Theme error:", e.message || e);
+            try { await m.react("❌"); } catch (_) {}
+            reply(`❌ Theme failed: ${String(e.message || e).slice(0, 160)}`);
+        }
+    },
+);
+
 // Update the auto-reply handler to use GitHubDB
 cmd(
     {
