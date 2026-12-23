@@ -9,6 +9,8 @@ const si = require('systeminformation');
 const emojiRegex = require('emoji-regex').default;
 const { storenumrepdata } = require('../lib/numreply-db');
 const { displayPrefix } = require('../lib/prefix');
+const { fetchLogoStyles, formatLogoStylesSection } = require('../lib/logo-menu');
+const { PRINCE_API_KEY } = require('../lib/prince-api');
 
 
 const DBM = require("../lib/database");
@@ -602,12 +604,28 @@ cmd({
             responseMsg += `⚠️ No commands found under *${cat}* category!\n`;
         }
 
+        // Logo category has only .logo/.logos commands; list every logo
+        // style grouped so users can see what to type.
+        if (cat === "logo") {
+            const styles = await fetchLogoStyles({ fetchImpl: fetch, apiKey: PRINCE_API_KEY });
+            responseMsg += formatLogoStylesSection(styles, prefix || ".");
+        }
+
         responseMsg += `\n${config.FOOTER}`;
 
-        await conn.sendMessage(from, {
-            image: { url: logo },
-            caption: responseMsg
-        }, { quoted: mek });
+        // WhatsApp image captions truncate around 1,024 chars; long
+        // category pages (logo styles, big categories) go as plain text
+        // in ONE message so nothing is cut off.
+        if (responseMsg.length > 1000) {
+            await conn.sendMessage(from, {
+                text: responseMsg
+            }, { quoted: mek });
+        } else {
+            await conn.sendMessage(from, {
+                image: { url: logo },
+                caption: responseMsg
+            }, { quoted: mek });
+        }
 
     } catch (e) {
         console.error(e);
