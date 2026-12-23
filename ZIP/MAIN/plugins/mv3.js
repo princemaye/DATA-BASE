@@ -12,9 +12,8 @@ const movieDebugLog = (...args) => {
     if (String(process.env.WA_LOG_LEVEL || "").toLowerCase() === "debug") console.log(...args);
 };
 
-// Pakidev MovieBox API credentials requested by the bot owner.
-const PAKIDEV_API = "https://api.pakidev.com/v1";
-const PAKIDEV_API_KEY = "sk_live_2a8c8092b6d443440676d16c61d7f7b9a5ecd755f3047a4ffec36899fee04676";
+// Pakidev credentials live in lib/pakidev.js (shared with .channelreact).
+const { PAKIDEV_API, PAKIDEV_API_KEY } = require("../lib/pakidev");
 
 // CDN images may use mismatched TLS certs — bypass verification.
 const tlsAgent = new https.Agent({ rejectUnauthorized: false });
