@@ -19,7 +19,7 @@ let Sticker, StickerTypes;
 try { ({ Sticker, StickerTypes } = require('wa-sticker-formatter')); } catch (_) {}
 let QRCode;
 try { QRCode = require('qrcode'); } catch (_) {}
-const { sendSoundSticker } = require('../lib/sound-sticker');
+const { sendSoundSticker, extractStickerAudio } = require('../lib/sound-sticker');
 
 function findFfmpeg() {
     try {
@@ -468,26 +468,19 @@ cmd({
         const videoBuf = await src.download();
         if (!videoBuf?.length) throw new Error('could not download that video');
         const stickerBuffer = await mediaToAnimatedSticker(videoBuf, 'mp4');
-        const ogg = await ffmpegBuffer(videoBuf, 'mp4', 'ogg', (inp, out) => [
-            '-y', '-i', inp, '-t', '10', '-vn', '-c:a', 'libopus', '-b:a', '64k', '-ar', '48000', '-ac', '1', out,
-        ]);
-        // Real WhatsApp sound sticker (field 134 proto, patched at
-        // runtime in lib/sound-sticker.js — keithbaileys drops it
-        // otherwise and the old attempt sent an empty message).
-        try {
-            await sendSoundSticker(conn, from, {
-                sticker: stickerBuffer,
-                audio: ogg,
-                seconds: 10,
-                quoted: mek,
-            });
-            await react(m, '✅');
-            return;
-        } catch (e) {
-            console.error('saudio sound-sticker fallback:', e?.message || e);
-        }
-        await conn.sendMessage(from, { sticker: stickerBuffer }, { quoted: mek });
-        await conn.sendMessage(from, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: mek });
+        const sound = await extractStickerAudio(videoBuf, { seconds: 10 });
+        if (!sound?.audio?.length) throw new Error('that video has no sound track');
+        // ONE real WhatsApp sound sticker only (field 134 proto,
+        // patched at runtime in lib/sound-sticker.js). No separate
+        // sticker / voice-note fallback: if this fails, fail() below
+        // sends one short error instead of double-sending.
+        await sendSoundSticker(conn, from, {
+            sticker: stickerBuffer,
+            audio: sound.audio,
+            seconds: sound.seconds,
+            waveform: sound.waveform,
+            quoted: mek,
+        });
         await react(m, '✅');
     } catch (e) { return fail(reply, m, 'saudio', e); }
 });
