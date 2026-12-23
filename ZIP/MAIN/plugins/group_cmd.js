@@ -132,72 +132,48 @@ cmd(
             if (participants.length === 0)
                 return reply("❌ No participants found.");
 
-            let vcard = "";
-            let index = 1;
-            let savedCount = 0;
+            // LID groups: ids are @lid and cached metadata often has no
+            // phone fields. Resolve via fresh metadata, the Baileys
+            // LID->PN mapping and the contact store before giving up.
+            const { resolveParticipantPhones } = require("../lib/participants");
+            const { contacts, skipped } = await resolveParticipantPhones(
+                conn,
+                participants,
+                { groupJid: from },
+            );
 
-            for (let member of participants) {
-                let phoneNumber = null;
-
-                if (member.jid && member.jid.includes("@s.whatsapp.net")) {
-                    phoneNumber = member.jid.split("@")[0];
-                } else if (member.pn) {
-                    phoneNumber = member.pn.replace(/[^0-9]/g, "");
-                } else if (member.id && member.id.includes("@s.whatsapp.net")) {
-                    phoneNumber = member.id.split("@")[0];
-                } else if (member.id && !member.id.includes("@lid")) {
-                    phoneNumber = member.id
-                        .split("@")[0]
-                        .replace(/[^0-9]/g, "");
-                }
-
-                if (phoneNumber && /^[0-9]{7,15}$/.test(phoneNumber)) {
-                    const displayName =
-                        member.notify ||
-                        member.name ||
-                        member.pushName ||
-                        `+${phoneNumber}`;
-                    vcard += `BEGIN:VCARD
-VERSION:3.0
-FN:[${index++}] ${displayName}
-TEL;type=CELL;type=VOICE;waid=${phoneNumber}:+${phoneNumber}
-END:VCARD
-`;
-                    savedCount++;
-                }
-            }
-
-            if (savedCount === 0)
+            if (contacts.length === 0)
                 return reply(
-                    "❌ No valid phone numbers found. Participants may be using LID format without phone number data.",
+                    "❌ Could not resolve any phone numbers in this group. WhatsApp is hiding them behind LIDs and no mapping is available yet — try again after members send a message.",
                 );
 
-            const vcfPath = path.join(__dirname, "group_contacts.vcf");
-            fs.writeFileSync(vcfPath, vcard.trim());
-
-            reply(`📥 Saving ${savedCount} contacts...`);
-            await sleep(1500);
+            const esc = (s) =>
+                String(s).replace(/([,;\\])/g, "\\$1").replace(/\r?\n/g, " ");
+            const vcard = contacts
+                .map(
+                    (c, i) =>
+                        `BEGIN:VCARD\nVERSION:3.0\nFN:[${i + 1}] ${esc(c.name)}\nTEL;type=CELL;type=VOICE;waid=${c.phone}:+${c.phone}\nEND:VCARD`,
+                )
+                .join("\n");
 
             await conn.sendMessage(
                 from,
                 {
-                    document: fs.readFileSync(vcfPath),
+                    document: Buffer.from(vcard, "utf8"),
                     mimetype: "text/vcard",
                     fileName: "prince_tech_contacts.vcf",
-                    caption: `
-✅ *Contacts Saved Successfully*
-
-👥 Group: *${groupMetadata.subject}*
-📇 Saved Contacts: *${savedCount}*
-👥 Total Members: *${participants.length}*
-
-${config.FOOTER}
-`,
+                    caption:
+                        `✅ *Contacts Saved*\n` +
+                        `👥 Group: *${groupMetadata.subject}*\n` +
+                        `📇 Saved: *${contacts.length}* / ${participants.length}` +
+                        (skipped
+                            ? `\n⚠️ Skipped (number hidden): *${skipped}*`
+                            : "") +
+                        `\n\n${config.FOOTER}`,
                 },
                 { quoted: mek },
             );
 
-            fs.unlinkSync(vcfPath); // cleanup
             await conn.sendMessage(from, {
                 react: { text: "✅", key: mek.key },
             });
