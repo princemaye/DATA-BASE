@@ -370,6 +370,121 @@ async function sendChatTheme(conn, jid, parsed, baileys) {
     return 'relay';
 }
 
+// ── Chat wallpaper (custom background image, V6 .wallpaper) ──────
+// Same type-34 chatThemeSetting, customImage field: the image is
+// uploaded as 'chat-wallpaper-image' (HKDF info "Chat Wallpaper",
+// upload path /mms/image) and referenced by directPath + mediaKey +
+// hashes. V5 keeps .wallpaper as the wallpaper downloader, so this
+// ships as .setwallpaper.
+
+function fixWallpaperMappings(baileys) {
+    try {
+        const b = baileys || loadBaileys();
+        const hk = b && b.MEDIA_HKDF_KEY_MAPPING;
+        const pm = b && b.MEDIA_PATH_MAP;
+        if (hk && hk['chat-wallpaper-image'] == null) hk['chat-wallpaper-image'] = 'Chat Wallpaper';
+        if (pm && pm['chat-wallpaper-image'] == null) pm['chat-wallpaper-image'] = '/mms/image';
+    } catch (_) {}
+}
+
+// Parse text after `.setwallpaper`: clear/reset/remove, an optional
+// image URL, and an optional target group (JID or invite link).
+// A replied image is handled by the caller and wins over a URL.
+function parseWallpaperArgs(rawText) {
+    const target = extractThemeTarget(rawText);
+    let text = target.text;
+    let url = null;
+    const urlMatch = text.match(/https?:\/\/[^\s|]+/i);
+    if (urlMatch) {
+        url = urlMatch[0].replace(/[)\].,]+$/, '');
+        text = (text.slice(0, urlMatch.index) + ' ' + text.slice(urlMatch.index + urlMatch[0].length)).trim();
+    }
+    const first = String(text.split(/\s+/).filter(Boolean)[0] || '').toLowerCase();
+    if (['clear', 'reset', 'remove', 'default', 'off'].includes(first)) {
+        return { kind: 'clear', url: null, targetJid: target.targetJid, inviteCode: target.inviteCode };
+    }
+    return { kind: 'set', url, targetJid: target.targetJid, inviteCode: target.inviteCode };
+}
+
+function wallpaperHelp(prefix) {
+    const p = prefix || '.';
+    return (
+        '🖼️ *CHAT WALLPAPER*\n' +
+        'Custom background image\n' +
+        'for everyone in this chat.\n\n' +
+        `• Reply to an image: \`${p}setwallpaper\`\n` +
+        `• From a link: \`${p}setwallpaper <image url>\`\n` +
+        `• Remove: \`${p}setwallpaper clear\`\n\n` +
+        '*Another group:* add JID/link\n' +
+        `• \`${p}setwallpaper 123@g.us\` (reply image)`
+    );
+}
+
+// Normalise to a WhatsApp-friendly JPEG (V6 uploaded the replied
+// image as-is; this only tames oversized/non-JPEG inputs). Falls
+// back to the original bytes when sharp is unavailable or fails.
+async function prepareWallpaperImage(buffer, sharpImpl) {
+    let sharp = sharpImpl;
+    if (sharp === undefined) {
+        try { sharp = require('sharp'); } catch (_) { sharp = null; }
+    }
+    if (!sharp || !Buffer.isBuffer(buffer) || !buffer.length) return buffer;
+    try {
+        return await sharp(buffer)
+            .rotate()
+            .resize({ width: 1920, height: 1920, fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: 85 })
+            .toBuffer();
+    } catch (_) {
+        return buffer;
+    }
+}
+
+// Encrypt + upload the image as chat-wallpaper-image; returns the
+// customImage object for the chatThemeSetting. Throws clear errors.
+async function uploadChatWallpaper(conn, buffer, baileys) {
+    const b = baileys || loadBaileys();
+    if (!b || typeof b.encryptedStream !== 'function') {
+        throw new Error('encryptedStream is unavailable on this connection, so nothing was applied.');
+    }
+    if (!conn || typeof conn.waUploadToServer !== 'function') {
+        throw new Error('waUploadToServer is unavailable on this connection, so nothing was applied.');
+    }
+    fixWallpaperMappings(b);
+    const enc = await b.encryptedStream(buffer, 'chat-wallpaper-image', { logger: console });
+    let directPath = null;
+    try {
+        const up = await conn.waUploadToServer(enc.encFilePath, {
+            mediaType: 'chat-wallpaper-image',
+            fileEncSha256B64: enc.fileEncSha256.toString('base64'),
+        });
+        directPath = up && up.directPath;
+    } finally {
+        if (enc.encFilePath) {
+            try { await require('fs').promises.unlink(enc.encFilePath); } catch (_) {}
+        }
+    }
+    if (!directPath) throw new Error('wallpaper upload failed — the server returned no directPath.');
+    return {
+        directPath,
+        mediaKey: enc.mediaKey,
+        fileEncSha256: enc.fileEncSha256,
+        fileSha256: enc.fileSha256,
+        dimLevel: 0,
+    };
+}
+
+// Set a chat wallpaper from image bytes. Native Baileys method when
+// present, else upload + type-34 relay like V6.
+async function sendChatWallpaper(conn, jid, buffer, baileys) {
+    if (conn && typeof conn.setChatWallpaper === 'function') {
+        await conn.setChatWallpaper(jid, buffer);
+        return 'native';
+    }
+    const customImage = await uploadChatWallpaper(conn, buffer, baileys);
+    return sendChatTheme(conn, jid, { customImage, setting: { customImage } }, baileys);
+}
+
 module.exports = {
     CHAT_THEME_PRESETS_FALLBACK,
     THEME_COLOR_PRESETS,
@@ -387,4 +502,10 @@ module.exports = {
     ensurePatched,
     hasNativeThemeMethod,
     sendChatTheme,
+    fixWallpaperMappings,
+    parseWallpaperArgs,
+    wallpaperHelp,
+    prepareWallpaperImage,
+    uploadChatWallpaper,
+    sendChatWallpaper,
 };

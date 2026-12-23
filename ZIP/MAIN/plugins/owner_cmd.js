@@ -3443,6 +3443,93 @@ cmd(
     },
 );
 
+// ── Chat wallpaper (ported from V6 Testm Cmds/Owner.js) ──────────
+// V6 .wallpaper sets a custom chat background from a replied image;
+// V5 .wallpaper downloads wallpapers, so this is .setwallpaper.
+// Owner-only, ✅ reaction only on success. Optional image URL and
+// optional target group by JID or invite link; clear removes it.
+cmd(
+    {
+        pattern: "setwallpaper",
+        alias: ["chatwallpaper", "setchatwallpaper"],
+        desc: "Set chat wallpaper from a replied image",
+        category: "owner",
+        use: ".setwallpaper (reply to image)",
+        react: "🖼️",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, q, quoted, reply, prefix, isOwners, isGroup, isBotAdmins, groupMetadata }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const p = prefix || ".";
+
+            const parsed = chatTheme.parseWallpaperArgs(q);
+            let targetJid = parsed.targetJid || from;
+            if (parsed.inviteCode) {
+                try {
+                    if (typeof conn.groupGetInviteInfo !== "function") throw new Error("groupGetInviteInfo unavailable");
+                    const info = await conn.groupGetInviteInfo(parsed.inviteCode);
+                    if (!info || !info.id) throw new Error("no group id in invite info");
+                    targetJid = info.id;
+                } catch (_) {
+                    try { await m.react("❌"); } catch (_) {}
+                    return reply("❌ That group link didn't work. Check it and try again.");
+                }
+            }
+
+            // WhatsApp drops type-34 settings in a group where only
+            // admins can edit group info and the bot is not admin.
+            if (targetJid === from
+                && chatTheme.themeGroupBlocked({ isGroup, isBotAdmin: isBotAdmins, groupMetadata })) {
+                try { await m.react("❌"); } catch (_) {}
+                return reply(chatTheme.themeBlockedMessage());
+            }
+
+            if (parsed.kind === "clear") {
+                await chatTheme.sendChatTheme(conn, targetJid, chatTheme.parseThemeArgs("clear"));
+                return reactDone(conn, mek, m);
+            }
+
+            // Image source: current image (caption command) or the
+            // quoted image wins; a URL is only used without one.
+            let buffer = null;
+            if (mek?.message?.imageMessage) {
+                buffer = await downloadMediaMessage(mek, "buffer", {}, {
+                    reuploadRequest: conn.updateMediaMessage, logger: console,
+                });
+            } else {
+                const target = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : null);
+                const type = target?.type || target?.mtype || "";
+                const mimetype = target?.mimetype || target?.msg?.mimetype || "";
+                if (target && (type === "imageMessage" || mimetype.startsWith("image/"))) {
+                    buffer = await target.download();
+                }
+            }
+            if (!Buffer.isBuffer(buffer) || !buffer.length) {
+                if (!parsed.url) return reply(chatTheme.wallpaperHelp(p));
+                const axios = require("axios");
+                const res = await axios.get(parsed.url, {
+                    responseType: "arraybuffer", timeout: 60000,
+                    maxContentLength: 20 * 1024 * 1024,
+                });
+                buffer = Buffer.from(res.data);
+            }
+            if (!Buffer.isBuffer(buffer) || !buffer.length) {
+                try { await m.react("❌"); } catch (_) {}
+                return reply("❌ Could not download that image. Try again.");
+            }
+
+            buffer = await chatTheme.prepareWallpaperImage(buffer);
+            await chatTheme.sendChatWallpaper(conn, targetJid, buffer);
+            await reactDone(conn, mek, m);
+        } catch (e) {
+            console.log("Setwallpaper error:", e.message || e);
+            try { await m.react("❌"); } catch (_) {}
+            reply(`❌ Wallpaper failed: ${String(e.message || e).slice(0, 160)}`);
+        }
+    },
+);
+
 // Update the auto-reply handler to use GitHubDB
 cmd(
     {
