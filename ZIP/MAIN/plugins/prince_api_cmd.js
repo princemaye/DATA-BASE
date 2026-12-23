@@ -478,4 +478,95 @@ cmd({
     }
 });
 
-module.exports = { parseNewsArgs, formatNews };
+
+// ============================= LOGO MAKER =============================
+const LOGO_POPULAR = ["hacker", "neon", "gold", "galaxy", "mascot", "glitch",
+    "fire", "dragonball", "naruto", "football", "royal", "chrome"];
+let logoStylesCache = null;
+
+async function fetchLogoStyles() {
+    if (logoStylesCache) return logoStylesCache;
+    const result = await princeApi("/logo/list", {}, 30000);
+    logoStylesCache = result?.styles || [];
+    return logoStylesCache;
+}
+
+function parseLogoArgs(q) {
+    const parts = String(q || "").split("|").map((x) => x.trim());
+    const head = (parts[0] || "").split(/\s+/).filter(Boolean);
+    const style = (head.shift() || "").toLowerCase();
+    return { style, text: head.join(" "), text2: parts[1] || "" };
+}
+
+function formatLogoList(styles) {
+    const groups = {};
+    for (const s of styles) (groups[s.group || "other"] ||= []).push(s.name);
+    let text = `🎨 *LOGO STYLES (${styles.length})*\nUse: .logo <style> <text>`;
+    for (const [group, names] of Object.entries(groups)) {
+        text += `\n\n*${group.toUpperCase()}*\n${names.join(", ")}`;
+    }
+    return text + `\n\nExample: .logo hacker Prince\n> ${config.FOOTER}`;
+}
+
+cmd({
+    pattern: "logo",
+    alias: ["logomaker", "textlogo"],
+    react: "🎨",
+    desc: "Create a logo: .logo <style> <text> (styles: .logos)",
+    category: "logo",
+    use: "logo hacker Prince",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        const { style, text, text2 } = parseLogoArgs(q);
+        if (!style || !text) {
+            return reply(`🎨 *Logo Maker*\nUse: .logo <style> <text>\nExample: .logo hacker Prince\nTwo lines: .logo mascot Prince | Tech\n\nPopular: ${LOGO_POPULAR.join(", ")}\nAll styles: .logos`);
+        }
+        await m.react("⏳");
+        const result = await princeApi(`/logo/${encodeURIComponent(style)}`,
+            { text, ...(text2 ? { text2 } : {}) }, 120000);
+        if (!result?.image_url) throw new Error("API returned no image");
+        await m.react("✅");
+        return conn.sendMessage(from, {
+            image: { url: result.image_url },
+            caption: `🎨 *${result.title || style}*\n> ${config.FOOTER}`,
+        }, { quoted: mek });
+    } catch (e) {
+        console.error("logo error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        const msg = apiError(e);
+        if (/unknown logo style/i.test(msg)) {
+            let similar = "";
+            try {
+                const styles = await fetchLogoStyles();
+                const { style } = parseLogoArgs(q);
+                const hits = styles.map((s) => s.name)
+                    .filter((n) => n.includes(style) || style.includes(n)).slice(0, 8);
+                if (hits.length) similar = `\nSimilar: ${hits.join(", ")}`;
+            } catch (_) {}
+            return reply(`❌ Unknown style.${similar}\nAll styles: .logos`);
+        }
+        return reply(`❌ Logo failed: ${msg}`);
+    }
+});
+
+cmd({
+    pattern: "logos",
+    alias: ["logolist", "logostyles"],
+    react: "🎨",
+    desc: "List all logo styles for .logo",
+    category: "logo",
+    use: "logos",
+    filename: __filename
+}, async (conn, mek, m, { from, reply }) => {
+    try {
+        const styles = await fetchLogoStyles();
+        if (!styles.length) return reply("❌ No styles returned, try again.");
+        return reply(formatLogoList(styles));
+    } catch (e) {
+        console.error("logos error:", e.message);
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
+module.exports = { parseNewsArgs, formatNews, parseLogoArgs, formatLogoList };
