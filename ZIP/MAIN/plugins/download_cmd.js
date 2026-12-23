@@ -1844,23 +1844,12 @@ async (conn, mek, m, { from, args, reply }) => {
         }
 
         for (let img of response.data) {
-            const imageUrl = img.urls.full;
-            const downloadLink = img.links.download;
-            const photographer = img.user.name;
-            const photographerProfile = img.user.links.html;
-
-            await conn.sendMessage(from, { image: { url: imageUrl },
-                caption: `
-➠ Wallpaper for: ${keyword}
-➠ Type: ${type}
-➠ Photographer: [${photographer}](${photographerProfile})
-➠ Download HD: [Link](${downloadLink})
-
-${config.FOOTER}`
+            await conn.sendMessage(from, { image: { url: img.urls.full },
+                caption: `> ${config.FOOTER}`
             });
         }
 
-        reply(`✅ Sent 3 wallpapers related to "${keyword}".`);
+        await m.react("✅");
 
     } catch (error) {
         console.error("❌ Error fetching wallpapers:", error);
