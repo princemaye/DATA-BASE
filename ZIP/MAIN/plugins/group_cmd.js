@@ -24,6 +24,7 @@ const key = dbData.key;
 const fs = require("fs");
 const path = require("path");
 const msgCounter = require("../lib/msg-counter");
+const { resolveParticipantList, resolveJidPhone } = require("../lib/participants");
 // ============================= L A N G U A G E =============================
 var allLangs = require("../lib/language.json");
 var LANG = config.LANG === "EN" ? "EN" : config.LANG === "FR" ? "FR" : "EN";
@@ -1485,8 +1486,10 @@ cmd(
 
             if (!users) return reply(removeUserReplyError);
 
-            const isUserInGroup = participants.some(
-                (member) => member.id === users,
+            const isUserInGroup = participants.some((member) =>
+                [member.id, member.jid, member.pn, member.lid, member.phoneNumber]
+                    .filter(Boolean)
+                    .some((value) => String(value).replace(/:\d+(?=@)/, "") === String(users).replace(/:\d+(?=@)/, "")),
             );
             if (!isUserInGroup) return reply(userNotInGroupError);
             let response = await conn.groupParticipantsUpdate(
@@ -1496,10 +1499,15 @@ cmd(
             );
 
             if (response && response[0].status === "200") {
+                // Action JID stays as-is (LID id is the correct target);
+                // only the displayed number is resolved from LID.
+                const displayNumber =
+                    (await resolveJidPhone(conn, users, { groupJid: from, participants })) ||
+                    users.split("@")[0];
                 await conn.sendMessage(
                     from,
                     {
-                        text: `@${users.split("@")[0]} ` + userRemovedFromGroup,
+                        text: `@${displayNumber} ` + userRemovedFromGroup,
                         mentions: [users],
                     },
                     { quoted: mek },
@@ -1620,12 +1628,15 @@ cmd(
 
             if (!users) return reply(removeUserReplyError);
 
+            const displayNumber =
+                (await resolveJidPhone(conn, users, { groupJid: from, participants })) ||
+                users.split("@")[0];
             const groupAdmins = await getGroupAdmins(participants);
             if (groupAdmins.includes(users))
                 return await conn.sendMessage(
                     from,
                     {
-                        text: `*@${users.split("@")[0]} Already an Admin* ❗`,
+                        text: `*@${displayNumber} Already an Admin* ❗`,
                         mentions: [users],
                     },
                     { quoted: mek },
@@ -1634,7 +1645,7 @@ cmd(
             await conn.sendMessage(
                 from,
                 {
-                    text: `*@${users.split("@")[0]} promoted as an Admin*  ✔️`,
+                    text: `*@${displayNumber} promoted as an Admin*  ✔️`,
                     mentions: [users],
                 },
                 { quoted: mek },
@@ -1706,12 +1717,15 @@ cmd(
             }
 
             if (!users) return reply(removeUserReplyError);
+            const displayNumber =
+                (await resolveJidPhone(conn, users, { groupJid: from, participants })) ||
+                users.split("@")[0];
             const groupAdmins = await getGroupAdmins(participants);
             if (!groupAdmins.includes(users))
                 return await conn.sendMessage(
                     from,
                     {
-                        text: `*@${users.split("@")[0]} Already not an Admin* ❗`,
+                        text: `*@${displayNumber} Already not an Admin* ❗`,
                         mentions: [users],
                     },
                     { quoted: mek },
@@ -1720,7 +1734,7 @@ cmd(
             await conn.sendMessage(
                 from,
                 {
-                    text: `*@${users.split("@")[0]} No longer an Admin*  ✔️`,
+                    text: `*@${displayNumber} No longer an Admin*  ✔️`,
                     mentions: [users],
                 },
                 { quoted: mek },
@@ -1767,9 +1781,12 @@ cmd(
             teks += `👥 *Members:* ${participants.length}\n\n`;
             teks += `━━━━━━━━━━━━━━━\n`;
 
-            participants.forEach((mem, i) => {
-                const jid = mem.jid || mem.pn || mem.id;
-                teks += `${i + 1}. @${jid.split("@")[0]}\n`;
+            // Resolve LID participants to real numbers for display;
+            // unresolved keep their @lid mention (still pings).
+            const resolved = await resolveParticipantList(conn, participants, { groupJid: from });
+            resolved.forEach((entry, i) => {
+                const label = entry.phone || entry.participant.notify || entry.participant.name || "member";
+                teks += `${i + 1}. @${label}\n`;
             });
 
             teks += `━━━━━━━━━━━━━━━`;
@@ -1778,7 +1795,7 @@ cmd(
                 from,
                 {
                     text: teks,
-                    mentions: participants.map((p) => p.jid || p.pn || p.id),
+                    mentions: resolved.map((entry) => entry.jid).filter(Boolean),
                 },
                 { quoted: mek },
             );
@@ -1964,10 +1981,10 @@ cmd(
             const members = groupMetadata?.participants || [];
             if (!members.length) return reply("❌ No group participants were found.");
 
-            const lines = members.map((member, index) => {
-                const jid = member.id || member.jid || member.pn || "unknown";
-                const number = String(jid).split("@")[0];
-                const label = member.notify || member.name || member.pushName || number;
+            const resolved = await resolveParticipantList(conn, members, { groupJid: from });
+            const lines = resolved.map(({ participant: member, phone }, index) => {
+                const number = phone || "number hidden";
+                const label = member.notify || member.name || member.pushName || (phone ? `+${phone}` : "Member");
                 const role = member.admin === "admin" || member.admin === "superadmin" ? " 👑" : "";
                 return `${index + 1}. ${label} — ${number}${role}`;
             });
@@ -2113,18 +2130,18 @@ cmd(
                         groupMetadata.owner ||
                         participants.find((p) => p.admin === "superadmin")?.id;
 
-                    const membersToKick = participants
-                        .filter((p) => {
-                            const number = p.id.split("@")[0];
+                    const resolvedAll = await resolveParticipantList(conn, participants, { groupJid: from });
+                    const membersToKick = resolvedAll
+                        .filter(({ participant: p, phone }) => {
                             return (
                                 p.id !== botLid &&
                                 p.id !== botNumber2 &&
                                 p.id !== groupOwner &&
                                 p.admin !== "admin" &&
-                                !SKIP_LIST.includes(number)
+                                !(phone && SKIP_LIST.includes(phone))
                             );
                         })
-                        .map((p) => p.id);
+                        .map(({ participant: p }) => p.id);
 
                     if (membersToKick.length === 0)
                         return reply("*No non-admin members to kick.*");
@@ -2304,6 +2321,9 @@ cmd(
 
             const groupMeta = await conn.groupMetadata(from);
             const participants = groupMeta.participants;
+            // Resolve LID -> phone first: presence may be keyed by either
+            // id, and display must show the real number, not LID digits.
+            const resolved = await resolveParticipantList(conn, participants, { groupJid: from });
 
             const onlineMembers = [];
             const presenceData = new Map();
@@ -2324,14 +2344,18 @@ cmd(
 
             try {
                 const batchSize = 5;
-                for (let i = 0; i < participants.length; i += batchSize) {
-                    const batch = participants.slice(i, i + batchSize);
+                for (let i = 0; i < resolved.length; i += batchSize) {
+                    const batch = resolved.slice(i, i + batchSize);
                     await Promise.all(
-                        batch.map(async (p) => {
-                            const jid = p.id || p.jid;
-                            try {
-                                await conn.presenceSubscribe(jid);
-                            } catch (e) {}
+                        batch.map(async (entry) => {
+                            // Subscribe both forms: presence updates may
+                            // arrive under the LID or the phone JID.
+                            const jids = [...new Set([entry.participant.id, entry.jid].filter(Boolean))];
+                            for (const jid of jids) {
+                                try {
+                                    await conn.presenceSubscribe(jid);
+                                } catch (e) {}
+                            }
                         }),
                     );
                     await sleep(500);
@@ -2339,31 +2363,23 @@ cmd(
 
                 await sleep(2000);
 
-                for (const p of participants) {
-                    const participantId = p.id || p.jid;
-                    const numOnly = participantId.split("@")[0];
-
-                    let presence =
-                        presenceData.get(participantId) ||
-                        presenceData.get(numOnly);
-
-                    if (!presence && p.pn) {
-                        presence =
-                            presenceData.get(p.pn) ||
-                            presenceData.get(p.pn.split("@")[0]);
+                for (const entry of resolved) {
+                    const p = entry.participant;
+                    const keys = [p.id, p.jid, p.pn, p.lid, entry.jid]
+                        .filter(Boolean)
+                        .flatMap((jid) => [jid, String(jid).split("@")[0]]);
+                    let presence = null;
+                    for (const key of keys) {
+                        presence = presenceData.get(key);
+                        if (presence) break;
                     }
 
                     if (
                         presence?.lastKnownPresence === "available" ||
                         presence?.lastKnownPresence === "composing"
                     ) {
-                        let displayJid = participantId;
-                        if (participantId.endsWith("@lid") && p.pn) {
-                            displayJid = p.pn;
-                        }
-                        const number = displayJid.split("@")[0];
-                        const name = p.notify || p.name || number;
-                        onlineMembers.push({ jid: displayJid, name, number });
+                        const number = entry.phone || p.notify || p.name || "member";
+                        onlineMembers.push({ jid: entry.jid, name: p.notify || p.name || number, number });
                     }
                 }
             } finally {
@@ -2439,7 +2455,9 @@ cmd(
 
             for (let i = 0; i < top.length; i++) {
                 const [jid, count] = top[i];
-                const num = jid.split("@")[0];
+                const num =
+                    (await resolveJidPhone(conn, jid, { groupJid: from, participants })) ||
+                    jid.split("@")[0];
                 mentions.push(jid);
                 rows += `${medals[i]} @${num} — *${count}* msg${count !== 1 ? "s" : ""}\n`;
             }

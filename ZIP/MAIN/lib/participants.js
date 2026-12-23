@@ -170,9 +170,93 @@ async function resolveParticipantPhones(conn, participants, opts = {}) {
     };
 }
 
+// Order-preserving variant for display commands (online, tagall,
+// participants): one entry per participant, phone null when hidden.
+// jid is the mention/display JID: real phone JID when resolved,
+// otherwise the participant's own id (mentioning @lid still pings).
+async function resolveParticipantList(conn, participants, opts = {}) {
+    const list = Array.isArray(participants) ? participants : [];
+    const out = list.map((p) => ({
+        participant: p,
+        phone: phoneFromParticipant(p),
+        jid: null,
+    }));
+    let pending = out.filter((e) => !e.phone);
+
+    if (pending.length && opts.groupJid && typeof conn?.groupMetadata === "function") {
+        try {
+            const fresh = await conn.groupMetadata(opts.groupJid);
+            const byKey = new Map();
+            for (const fp of fresh?.participants || []) {
+                for (const key of [fp?.lid, fp?.id, fp?.jid]) {
+                    if (key) byKey.set(String(key).replace(/:.*@/, "@"), fp);
+                }
+            }
+            for (const e of pending) {
+                const lid = lidFromParticipant(e.participant);
+                const match =
+                    (lid && byKey.get(lid)) ||
+                    (e.participant?.id &&
+                        byKey.get(String(e.participant.id).replace(/:.*@/, "@")));
+                e.phone = phoneFromParticipant(match);
+            }
+            pending = pending.filter((e) => !e.phone);
+        } catch {}
+    }
+
+    if (pending.length) {
+        await Promise.allSettled(
+            pending.map(async (e) => {
+                const lid = lidFromParticipant(e.participant);
+                if (lid) e.phone = await pnForLid(conn, lid);
+            }),
+        );
+    }
+
+    for (const e of out) {
+        e.jid = e.phone
+            ? `${e.phone}@s.whatsapp.net`
+            : e.participant?.id || e.participant?.jid || null;
+    }
+    return out;
+}
+
+// Resolve one JID (often @lid from a quote/mention) to phone digits.
+// opts: { groupJid, participants } for the metadata/participant routes.
+async function resolveJidPhone(conn, jid, opts = {}) {
+    if (!jid || typeof jid !== "string") return null;
+    const direct = digitsFrom(jid);
+    if (direct) return direct;
+    if (!jid.endsWith("@lid")) return null;
+
+    try {
+        if (typeof conn?.getJidFromLid === "function") {
+            const phone = digitsFrom(await conn.getJidFromLid(jid));
+            if (phone) return phone;
+        }
+    } catch {}
+
+    const fromMapping = await pnForLid(conn, jid);
+    if (fromMapping) return fromMapping;
+
+    let list = opts.participants;
+    if (!list && opts.groupJid && typeof conn?.groupMetadata === "function") {
+        try {
+            list = (await conn.groupMetadata(opts.groupJid))?.participants;
+        } catch {}
+    }
+    const match = (list || []).find(
+        (p) => p?.id === jid || p?.lid === jid || p?.jid === jid,
+    );
+    return phoneFromParticipant(match);
+}
+
 module.exports = {
     digitsFrom,
     phoneFromParticipant,
     lidFromParticipant,
+    pnForLid,
     resolveParticipantPhones,
+    resolveParticipantList,
+    resolveJidPhone,
 };

@@ -51,6 +51,7 @@ const key = dbData.key;
 const { storenumrepdata } = require("../lib/numreply-db");
 const { validatePrefix, normalizePrefix, displayPrefix } = require("../lib/prefix");
 const updateState = require("../lib/update-state");
+const { resolveJidPhone } = require("../lib/participants");
 
 const VV_MEDIA_TYPES = {
     imageMessage: "image",
@@ -325,10 +326,13 @@ cmd(
             // Check if user is mentioned
             if (m.quoted) {
                 targetUser = m.quoted.sender;
-                targetNumber = targetUser.split("@")[0];
             } else if (m.mentionUser && m.mentionUser[0]) {
                 targetUser = m.mentionUser[0];
-                targetNumber = targetUser.split("@")[0];
+            }
+            if (targetUser !== sender) {
+                targetNumber =
+                    (await resolveJidPhone(conn, targetUser, { groupJid: from })) ||
+                    targetUser.split("@")[0];
             }
 
             // Only admins can check others' warnings
@@ -408,7 +412,11 @@ cmd(
                 );
             }
 
-            const targetNumber = targetUser.split("@")[0];
+            // LID target: display/check the real number, not LID digits.
+            // targetUser itself stays the action/mention JID.
+            const targetNumber =
+                (await resolveJidPhone(conn, targetUser, { groupJid: from })) ||
+                targetUser.split("@")[0];
             await warning_db.resetWarnings(from, targetUser);
 
             await reply(`✅ Warnings have been reset for @${targetNumber}.`, {
@@ -475,7 +483,11 @@ cmd(
                 );
             }
 
-            const targetNumber = targetUser.split("@")[0];
+            // LID target: display/check the real number, not LID digits.
+            // targetUser itself stays the action/mention JID.
+            const targetNumber =
+                (await resolveJidPhone(conn, targetUser, { groupJid: from })) ||
+                targetUser.split("@")[0];
 
             // CHECK 1: Don't allow warning yourself
             if (targetUser === sender) {
@@ -531,8 +543,8 @@ cmd(
             if (groupMetadata) {
                 const admins = groupMetadata.participants
                     .filter((p) => p.admin)
-                    .map((p) => p.id);
-                if (admins.includes(targetUser)) {
+                    .flatMap((p) => [p.id, p.jid, p.pn, p.lid].filter(Boolean));
+                if (admins.includes(targetUser) || admins.includes(`${targetNumber}@s.whatsapp.net`)) {
                     return reply(
                         `🛡️ *Admin Protection*\n@${targetNum} is a group admin. You cannot warn group admins.`,
                     );
@@ -937,6 +949,16 @@ cmd(
                     react: { text: "❓", key: msg.key },
                 });
                 return;
+            }
+
+            // LID user: store/display the real phone JID when resolvable,
+            // so SUDO_NUMBERS matches the sender number on later messages.
+            // Unresolvable LID is kept as-is (still matches LID senders).
+            if (user.endsWith("@lid")) {
+                const phone = await resolveJidPhone(conn, user, {
+                    groupJid: isGroup ? from : null,
+                });
+                if (phone) user = `${phone}@s.whatsapp.net`;
             }
 
             let userTag = "User Jid";
@@ -1663,6 +1685,13 @@ cmd(
                     } catch {}
                 }
 
+                if (resolved === targetJid) {
+                    const phone = await resolveJidPhone(conn, targetJid, {
+                        groupJid: isGroup ? from : null,
+                    });
+                    if (phone) resolved = `${phone}@s.whatsapp.net`;
+                }
+
                 targetJid = resolved;
             }
 
@@ -1780,6 +1809,13 @@ cmd(
                     } catch {}
                 }
 
+                if (realJid === targetUser) {
+                    const phone = await resolveJidPhone(conn, targetUser, {
+                        groupJid: isGroup ? from : null,
+                    });
+                    if (phone) realJid = `${phone}@s.whatsapp.net`;
+                }
+
                 if (realJid === targetUser && !isGroup) {
                     if (from.includes("@s.whatsapp.net")) {
                         realJid = from;
@@ -1791,9 +1827,11 @@ cmd(
                 .replace(/@s\.whatsapp\.net$/, "")
                 .replace(/@lid$/, "")
                 .split(":")[0];
-            const mentionJid = number.match(/^\d+$/)
-                ? `${number}@s.whatsapp.net`
-                : realJid;
+            const mentionJid = realJid.endsWith("@lid")
+                ? realJid
+                : number.match(/^\d+$/)
+                  ? `${number}@s.whatsapp.net`
+                  : realJid;
 
             let profilePictureUrl;
             try {
@@ -1959,7 +1997,10 @@ cmd(
 
         try {
             await conn.updateBlockStatus(userToBlock, "block");
-            await reply(`✅ Blocked: @${userToBlock.split("@")[0]}`, {
+            const blockedNumber =
+                (await resolveJidPhone(conn, userToBlock, { groupJid: isGroup ? from : null })) ||
+                userToBlock.split("@")[0];
+            await reply(`✅ Blocked: @${blockedNumber}`, {
                 mentions: [userToBlock],
             });
         } catch (e) {
@@ -1996,7 +2037,10 @@ cmd(
 
         try {
             await conn.updateBlockStatus(userToUnblock, "unblock");
-            await reply(`✅ Unblocked: @${userToUnblock.split("@")[0]}`, {
+            const unblockedNumber =
+                (await resolveJidPhone(conn, userToUnblock, { groupJid: isGroup ? from : null })) ||
+                userToUnblock.split("@")[0];
+            await reply(`✅ Unblocked: @${unblockedNumber}`, {
                 mentions: [userToUnblock],
             });
         } catch (e) {
