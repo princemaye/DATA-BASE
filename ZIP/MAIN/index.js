@@ -1,3 +1,7 @@
+// Install any dependency a core update added before loading anything else.
+// (.update replaces core files but never runs npm install.)
+try { require('./lib/ensure-deps').ensureDeps(); } catch (e) { console.log('[deps] check failed:', e.message); }
+
 const {
     default: makeWASocket,
     useMultiFileAuthState,
