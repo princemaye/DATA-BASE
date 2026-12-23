@@ -19,7 +19,6 @@ let Sticker, StickerTypes;
 try { ({ Sticker, StickerTypes } = require('wa-sticker-formatter')); } catch (_) {}
 let QRCode;
 try { QRCode = require('qrcode'); } catch (_) {}
-const { sendSoundSticker, extractStickerAudio } = require('../lib/sound-sticker');
 
 function findFfmpeg() {
     try {
@@ -448,41 +447,6 @@ cmd({
         await react(m, '✅');
         return conn.sendMessage(from, { sticker }, { quoted: mek });
     } catch (e) { return fail(reply, m, 'take', e); }
-});
-
-cmd({
-    pattern: 'saudio',
-    alias: ['audiosticker', 'stikeraudio'],
-    react: '🔊',
-    desc: 'Create an audio sticker from a video',
-    category: 'convert',
-    use: 'saudio (reply to video)',
-    filename: __filename,
-}, async (conn, mek, m, { from, reply, quoted }) => {
-    const src = quotedTarget(m, quoted);
-    if (!src || mediaKind(src.type, src.mimetype) !== 'video') {
-        return reply('📌 Reply to a *video* (max 10s) with .saudio');
-    }
-    try {
-        await react(m, '⏳');
-        const videoBuf = await src.download();
-        if (!videoBuf?.length) throw new Error('could not download that video');
-        const stickerBuffer = await mediaToAnimatedSticker(videoBuf, 'mp4');
-        const sound = await extractStickerAudio(videoBuf, { seconds: 10 });
-        if (!sound?.audio?.length) throw new Error('that video has no sound track');
-        // ONE real WhatsApp sound sticker only (field 134 proto,
-        // patched at runtime in lib/sound-sticker.js). No separate
-        // sticker / voice-note fallback: if this fails, fail() below
-        // sends one short error instead of double-sending.
-        await sendSoundSticker(conn, from, {
-            sticker: stickerBuffer,
-            audio: sound.audio,
-            seconds: sound.seconds,
-            waveform: sound.waveform,
-            quoted: mek,
-        });
-        await react(m, '✅');
-    } catch (e) { return fail(reply, m, 'saudio', e); }
 });
 
 async function searchStickerGifs(query, limit) {
