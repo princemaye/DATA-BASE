@@ -486,189 +486,153 @@ cmd({
 
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  PHOTO EDITOR COMMANDS  (Gifted API)
-//  Usage for all three: reply to an image (or send image as caption) + prompt
+//  PHOTO EDITOR COMMANDS  (Prince API image-edit, one call)
+//  .photoedit <prompt>                 reply to an image (or image caption)
+//  .photoedit <image url> | <prompt>   edit an image from a link
+//  photoedit2 / photoedit3 are the same editor; old model/resolution
+//  arguments are accepted and ignored.
 // ═══════════════════════════════════════════════════════════════════════════
 
-const GIFTED_PE_KEY = 'gifted';
-const GIFTED_PE_BASE = 'https://api.giftedtech.co.ke/api/tools';
+const PHOTOEDIT_TIMEOUT = 300000; // generation can take minutes; wait for it
+// Model/resolution names from the old photoedit2/photoedit3 usage. They are
+// dropped from the prompt so old habits keep working on the new editor.
+const PHOTOEDIT_LEGACY_ARGS = new Set([
+    'ezremove_4.0', 'ezremove_4.0_pro', 'ezremove_3.0', 'ezremove_3.0_pro',
+    'nano_banana', 'nano_banana_pro', 'seedream_4', 'seedream_45',
+    'gpt-image-1', 'gpt_image_1', '1k', '2k', '4k',
+]);
 
-// Helper: download quoted/current image → upload to Catbox → return public URL
-async function getEditableImageUrl(conn, mek, m) {
-    try {
-        const msgType = mek.message
-            ? Object.keys(mek.message).find(k => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage')
-            : null;
-
-        let buf = null;
-        if (msgType === 'imageMessage') {
-            buf = await downloadMediaMessage(mek, 'buffer', {});
-        } else if (m.quoted && m.quoted.type === 'imageMessage') {
-            buf = await m.quoted.download();
+// Split the command text into { prompt, url }. A quoted/current image always
+// wins: when one is present the whole text is the instruction, so a link
+// mentioned in the prompt can never hide the image being replied to. Without
+// an image, the first http(s) link is the image and the rest is the prompt.
+function parsePhotoEditArgs(q, hasImage) {
+    let text = String(q || '').trim();
+    let url = null;
+    if (!hasImage) {
+        const match = text.match(/https?:\/\/[^\s|]+/i);
+        if (match) {
+            url = match[0].replace(/[)\].,]+$/, '');
+            text = (text.slice(0, match.index) + ' ' + text.slice(match.index + match[0].length)).trim();
         }
-        if (!buf) return null;
+    }
+    // Drop legacy "| <model> | <resolution>" tails, keep any other pipe text.
+    const prompt = text.split('|')
+        .map((part) => part.trim())
+        .filter((part) => part && !PHOTOEDIT_LEGACY_ARGS.has(part.toLowerCase()))
+        .join(' | ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return { prompt, url };
+}
 
-        const url = await uploadToCatbox(buf, 'photo.jpg');
-        return url || null;
-    } catch {
-        return null;
+// The image to edit: the current message if it is an image (caption command),
+// else the quoted image. Returns { download, mimetype } or null.
+function editableImageSource(mek, m, quoted) {
+    if (mek?.message?.imageMessage) {
+        return {
+            mimetype: mek.message.imageMessage.mimetype || 'image/jpeg',
+            download: () => downloadMediaMessage(mek, 'buffer', {}),
+        };
+    }
+    const target = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : null);
+    if (!target) return null;
+    const type = target.type || target.mtype || '';
+    const mimetype = target.mimetype || target.msg?.mimetype || '';
+    if (type !== 'imageMessage' && !mimetype.startsWith('image/')) return null;
+    return { mimetype: mimetype || 'image/jpeg', download: () => target.download() };
+}
+
+function photoEditError(e) {
+    if (e?.code === 'ECONNABORTED') return 'the edit took too long and timed out. Try again.';
+    const apiMsg = e?.response?.data?.error || e?.response?.data?.message;
+    if (apiMsg) return String(apiMsg).replace(/https?:\/\/\S+/gi, '').trim().slice(0, 200);
+    if (e?.response?.status) return 'the editor is busy right now. Try again in a moment.';
+    return e?.message || 'something went wrong. Try again.';
+}
+
+// Shared handler for photoedit / photoedit2 / photoedit3 (+ aliases).
+async function photoEditHandler(conn, mek, m, { from, q, quoted, reply }) {
+    const source = editableImageSource(mek, m, quoted);
+    const { prompt, url } = parsePhotoEditArgs(q, !!source);
+    if (!prompt || (!source && !url)) {
+        return reply(
+            '🎨 *Photo edit*\n' +
+            'Reply to an image: `.photoedit make the background a beach`\n' +
+            'Or with a link: `.photoedit <image url> | make the background a beach`'
+        );
+    }
+    try { await m.react('⏳'); } catch (_) {}
+    try {
+        let data;
+        if (source) {
+            // Send the image bytes straight to our own API (no public upload).
+            const buf = await source.download();
+            if (!buf?.length) throw new Error('could not download that image. Try sending it again.');
+            const mime = source.mimetype.split(';')[0].trim().toLowerCase() || 'image/jpeg';
+            const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' }[mime] || 'jpg';
+            let body;
+            const headers = {};
+            if (typeof FormData !== 'undefined' && typeof Blob !== 'undefined') {
+                body = new FormData();
+                body.append('image', new Blob([buf], { type: mime }), `photo.${ext}`);
+                body.append('prompt', prompt);
+            } else {
+                const FormDataPkg = require('form-data');
+                body = new FormDataPkg();
+                body.append('image', buf, { filename: `photo.${ext}`, contentType: mime });
+                body.append('prompt', prompt);
+                Object.assign(headers, body.getHeaders());
+            }
+            ({ data } = await axios.post(`${PRINCE_API_BASE}/image-edit`, body, {
+                params: { apikey: PRINCE_API_KEY },
+                headers,
+                timeout: PHOTOEDIT_TIMEOUT,
+                maxBodyLength: Infinity,
+                maxContentLength: Infinity,
+            }));
+        } else {
+            ({ data } = await axios.get(`${PRINCE_API_BASE}/image-edit`, {
+                params: { apikey: PRINCE_API_KEY, url, prompt },
+                timeout: PHOTOEDIT_TIMEOUT,
+            }));
+        }
+        const imageUrl = data?.result?.image_url || data?.result?.url;
+        if (!data?.success || !imageUrl) {
+            throw new Error(data?.error || data?.message || 'the editor could not process this image. Try a different photo or prompt.');
+        }
+        try { await m.react('✅'); } catch (_) {}
+        return conn.sendMessage(from, {
+            image: { url: imageUrl },
+            caption: `> ${config.FOOTER}`,
+        }, { quoted: mek });
+    } catch (e) {
+        console.error('photoedit error:', e.message);
+        try { await m.react('❌'); } catch (_) {}
+        return reply(`❌ Photo edit failed: ${photoEditError(e)}`);
     }
 }
 
-// ── photoedit (V1) ──────────────────────────────────────────────────────────
-cmd({
-    pattern: 'photoedit',
-    alias: ['pedit', 'editphoto'],
-    react: '🎨',
-    desc: 'AI photo editor — reply to an image with a prompt',
-    category: 'ai',
-    use: '.photoedit <prompt>  (reply to image)',
-    filename: __filename,
-},
-async (conn, mek, m, { from, q, reply }) => {
-    try {
-        if (!q) return reply('*Please provide a prompt.*\nExample: `.photoedit change his shirt to red`');
+const photoEditCommands = [
+    ['photoedit', ['pedit', 'editphoto'], '🎨'],
+    ['photoedit2', ['pedit2', 'editphoto2', 'gptphoto'], '🖼️'],
+    ['photoedit3', ['pedit3', 'editphoto3', 'aiphoto'], '✨'],
+];
+for (const [pattern, alias, react] of photoEditCommands) {
+    cmd({
+        pattern,
+        alias,
+        react,
+        desc: 'AI photo editor — reply to an image with a prompt',
+        category: 'ai',
+        use: `.${pattern} <prompt>  (reply to image)`,
+        filename: __filename,
+    }, photoEditHandler);
+}
 
-        const imgUrl = await getEditableImageUrl(conn, mek, m);
-        if (!imgUrl) return reply('*Please reply to an image or send one as a caption.*');
 
-        const statusMsg = await conn.sendMessage(from, { text: '🎨 _Editing your photo..._' }, { quoted: mek });
-
-        const res = await fetchJson(
-            `${GIFTED_PE_BASE}/photoeditor?apikey=${GIFTED_PE_KEY}&url=${encodeURIComponent(imgUrl)}&prompt=${encodeURIComponent(q)}`
-        );
-
-        if (!res?.result || typeof res.result !== 'string') {
-            await conn.sendMessage(from, { text: '❌ *Edit failed. The API could not process this image.*', edit: statusMsg.key });
-            return;
-        }
-
-        await conn.sendMessage(from, { text: '✅ _Done!_', edit: statusMsg.key });
-        await conn.sendMessage(from, {
-            image: { url: res.result },
-            caption: `✏️ *Photo Edit Complete*\n\n📝 _Prompt: ${q}_\n\n> ${config.FOOTER}`,
-        }, { quoted: mek });
-
-    } catch (e) {
-        console.error('photoedit error:', e.message);
-        reply('❌ *An error occurred. Please try again.*');
-    }
-});
-
-// ── photoedit2 (V2 — GPT image model) ──────────────────────────────────────
-cmd({
-    pattern: 'photoedit2',
-    alias: ['pedit2', 'editphoto2', 'gptphoto'],
-    react: '🖼️',
-    desc: 'AI photo editor v2 (GPT model) — reply to an image with a prompt',
-    category: 'ai',
-    use: '.photoedit2 <prompt>  (reply to image)',
-    filename: __filename,
-},
-async (conn, mek, m, { from, q, reply }) => {
-    try {
-        if (!q) return reply('*Please provide a prompt.*\nExample: `.photoedit2 make the background a beach`');
-
-        const imgUrl = await getEditableImageUrl(conn, mek, m);
-        if (!imgUrl) return reply('*Please reply to an image or send one as a caption.*');
-
-        const statusMsg = await conn.sendMessage(from, { text: '🖼️ _Editing with GPT model..._' }, { quoted: mek });
-
-        // V2 returns raw PNG binary, not JSON
-        const res = await axios.get(
-            `${GIFTED_PE_BASE}/photoeditorv2?apikey=${GIFTED_PE_KEY}&url=${encodeURIComponent(imgUrl)}&prompt=${encodeURIComponent(q)}&model=gpt-image-1`,
-            { responseType: 'arraybuffer', timeout: 90000 }
-        );
-
-        const contentType = res.headers['content-type'] || '';
-        if (!contentType.includes('image')) {
-            await conn.sendMessage(from, { text: '❌ *Edit failed. The API returned an unexpected response.*', edit: statusMsg.key });
-            return;
-        }
-
-        const imgBuf = Buffer.from(res.data);
-        await conn.sendMessage(from, { text: '✅ _Done!_', edit: statusMsg.key });
-        await conn.sendMessage(from, {
-            image: imgBuf,
-            caption: `🖼️ *Photo Edit v2 Complete*\n\n📝 _Prompt: ${q}_\n🤖 _Model: GPT-image-1_\n\n> ${config.FOOTER}`,
-        }, { quoted: mek });
-
-    } catch (e) {
-        console.error('photoedit2 error:', e.message);
-        reply('❌ *An error occurred. Please try again.*');
-    }
-});
-
-// ── photoedit3 (V3 — model + resolution selection) ─────────────────────────
-// Usage: .photoedit3 <prompt>
-//        .photoedit3 <prompt> | <model>
-//        .photoedit3 <prompt> | <model> | <resolution>
-// Available models: ezremove_4.0, ezremove_4.0_pro, ezremove_3.0, ezremove_3.0_pro,
-//                   nano_banana, nano_banana_pro, seedream_4, seedream_45
-// Available resolutions: 1K, 2K, 4K
-cmd({
-    pattern: 'photoedit3',
-    alias: ['pedit3', 'editphoto3', 'aiphoto'],
-    react: '✨',
-    desc: 'AI photo editor v3 (multi-model) — reply to an image with a prompt',
-    category: 'ai',
-    use: '.photoedit3 <prompt> | <model> | <resolution>',
-    filename: __filename,
-},
-async (conn, mek, m, { from, q, reply }) => {
-    try {
-        if (!q) {
-            return reply(
-                '*Usage:* `.photoedit3 <prompt> | <model> | <resolution>`\n\n' +
-                '*Models:* ezremove_4.0, ezremove_4.0_pro, ezremove_3.0, ezremove_3.0_pro, nano_banana, nano_banana_pro, seedream_4, seedream_45\n' +
-                '*Resolutions:* 1K, 2K, 4K\n\n' +
-                '_Defaults: model=ezremove\\_4.0, resolution=1K_'
-            );
-        }
-
-        const parts   = q.split('|').map(s => s.trim());
-        const prompt  = parts[0];
-        const model   = parts[1] || 'ezremove_4.0';
-        const resolution = parts[2] || '1K';
-
-        const imgUrl = await getEditableImageUrl(conn, mek, m);
-        if (!imgUrl) return reply('*Please reply to an image or send one as a caption.*');
-
-        const statusMsg = await conn.sendMessage(from, {
-            text: `✨ _Editing with model *${model}* at *${resolution}*..._`,
-        }, { quoted: mek });
-
-        const res = await fetchJson(
-            `${GIFTED_PE_BASE}/photoeditorv3?apikey=${GIFTED_PE_KEY}` +
-            `&url=${encodeURIComponent(imgUrl)}` +
-            `&prompt=${encodeURIComponent(prompt)}` +
-            `&model=${encodeURIComponent(model)}` +
-            `&resolution=${encodeURIComponent(resolution)}`
-        );
-
-        const outputUrl = res?.result?.output;
-        if (!outputUrl) {
-            await conn.sendMessage(from, { text: '❌ *Edit failed. The API could not process this image.*', edit: statusMsg.key });
-            return;
-        }
-
-        await conn.sendMessage(from, { text: '✅ _Done!_', edit: statusMsg.key });
-        await conn.sendMessage(from, {
-            image: { url: outputUrl },
-            caption:
-                `✨ *Photo Edit v3 Complete*\n\n` +
-                `📝 _Prompt: ${prompt}_\n` +
-                `🤖 _Model: ${model}_\n` +
-                `🖥️ _Resolution: ${resolution}_\n\n` +
-                `> ${config.FOOTER}`,
-        }, { quoted: mek });
-
-    } catch (e) {
-        console.error('photoedit3 error:', e.message);
-        reply('❌ *An error occurred. Please try again.*');
-    }
-});
-
+const GIFTED_PE_KEY = 'gifted';
+const GIFTED_PE_BASE = 'https://api.giftedtech.co.ke/api/tools';
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  GIFTED TOOLS — AUDIO & IMAGE PROCESSING
@@ -863,3 +827,5 @@ cmd({
         return reply(`❌ Speech failed: ${e.response?.data?.error || e.message}\nCheck the voice name with *.voices*`);
     }
 });
+
+module.exports = { parsePhotoEditArgs };
