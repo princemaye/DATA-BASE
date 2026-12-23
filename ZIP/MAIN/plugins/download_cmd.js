@@ -78,20 +78,73 @@ async function downloadYoutubeFromKermApi(url, kind, requestedQuality) {
     throw new Error(`Kerm ${endpoint} failed: ${safeError}`);
 }
 
-async function fetchYoutubeMediaBuffer(url) {
-    const { data } = await axios.get(url, {
-        responseType: "arraybuffer",
-        timeout: 120000,
-        maxContentLength: 80 * 1024 * 1024,
-        headers: {
-            // The signed Zeta media links return 403/404 for Axios' default User-Agent.
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            Accept: "audio/*,video/*,application/octet-stream,*/*",
-        },
+// Stream media straight from the host into Baileys ({ audio: { stream } })
+// instead of downloading the whole file into server memory first. Buffering
+// full songs/videos caused memory-exceed crashes on small hosts; streaming
+// keeps only small chunks in RAM, same as the movie downloader (mv2.js).
+const MEDIA_STREAM_HEADERS = {
+    // The signed Zeta media links return 403/404 for Axios' default User-Agent.
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Accept: "audio/*,video/*,application/octet-stream,*/*",
+};
+
+async function openMediaStream(url, headers = MEDIA_STREAM_HEADERS, timeout = 120000) {
+    const response = await axios.get(url, {
+        responseType: "stream",
+        timeout,
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
+        headers,
     });
-    const buffer = Buffer.from(data);
-    if (!buffer.length) throw new Error("The media host returned an empty file.");
-    return buffer;
+    const stream = response.data;
+    const contentLength = parseInt(response.headers?.["content-length"], 10) || 0;
+    const contentType = String(response.headers?.["content-type"] || "");
+    if (!stream || contentLength === 0 && response.headers?.["content-length"] === "0") {
+        stream?.destroy?.();
+        throw new Error("The media host returned an empty file.");
+    }
+    // An HTML/JSON body here is an error page, not media; fail before
+    // streaming it to WhatsApp as a broken audio/video file.
+    if (/text\/html|application\/json/i.test(contentType)) {
+        stream.destroy?.();
+        const error = new Error(`The media host returned ${contentType} instead of a media file.`);
+        error.response = { status: response.status };
+        throw error;
+    }
+    return { stream, contentLength, contentType };
+}
+
+// Opens a fresh stream per send (a stream can only be consumed once, so
+// audio + document each get their own). If the signed link is rejected
+// before streaming starts (403/404/410), re-resolve it once and retry.
+function createYoutubeMediaOpener(sourceUrl, kind, quality, initialDownloadUrl) {
+    let downloadUrl = initialDownloadUrl;
+    return {
+        get downloadUrl() { return downloadUrl; },
+        async open() {
+            try {
+                return await openMediaStream(downloadUrl);
+            } catch (error) {
+                error.response?.data?.destroy?.();
+                if (![403, 404, 410].includes(error?.response?.status)) throw error;
+                const refreshed = await downloadYoutubeFromPrinceApi(sourceUrl, kind, quality);
+                downloadUrl = refreshed.downloadUrl;
+                return openMediaStream(downloadUrl);
+            }
+        },
+    };
+}
+
+// Send one streamed payload; destroy the stream if the send fails so the
+// host connection does not linger.
+async function sendStreamed(conn, from, payload, quoted) {
+    const media = payload.audio || payload.video || payload.document || payload.image;
+    try {
+        return await conn.sendMessage(from, payload, { quoted });
+    } catch (error) {
+        media?.stream?.destroy?.();
+        throw error;
+    }
 }
 
 async function downloadYoutubeFromPrinceApi(url, kind, quality) {
@@ -425,72 +478,61 @@ cmd({
 
         const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "audio", 128);
 
-        let audioBuffer;
-        try {
-            audioBuffer = await fetchYoutubeMediaBuffer(downloadUrl);
-        } catch (error) {
-            // The media host can occasionally reject a signed link; request a fresh one once.
-            if (![404, 410].includes(error?.response?.status)) throw error;
-            const refreshed = await downloadYoutubeFromPrinceApi(url, "audio", 128);
-            audioBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
-        }
-
         if(!downloadUrl){
             reply(downUrlNotfound, "⁉️");
             return;
         }
 
-        await m.react("⬆️");
-
-        const sanitizedTitle = (apiTitle || title).replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
+        // Stream host -> Baileys -> WhatsApp; never buffer the whole song.
+        const media = createYoutubeMediaOpener(url, "audio", 128, downloadUrl);
+        const sanitizedTitle = (apiTitle || title).replace(/[<>:\"/\\|?*]/g, '').substring(0, 100);
+        const audioPayload = (stream) => ({
+            audio: { stream },
+            mimetype: "audio/mpeg",
+            fileName: `${sanitizedTitle}.mp3`
+        });
+        const documentPayload = (stream) => ({
+            document: { stream },
+            fileName: `${sanitizedTitle}.mp3`,
+            mimetype: "audio/mpeg",
+            caption: `${sanitizedTitle}\n\n> ${config.FOOTER}`
+        });
 
         if(type === "audio"){
-            await conn.sendMessage(from, {
-                audio: audioBuffer,
-                mimetype: "audio/mpeg",
-                fileName: `${sanitizedTitle}.mp3`
-            }, { quoted: mek });
+            const { stream } = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, audioPayload(stream), mek);
             await m.react("✅");
 
         } else if(type === "doc"){
-            await conn.sendMessage(from, {
-                document: audioBuffer,
-                fileName: `${sanitizedTitle}.mp3`,
-                mimetype: "audio/mpeg",
-                caption: `${sanitizedTitle}\n\n> ${config.FOOTER}`
-            }, { quoted: mek });
+            const { stream } = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, documentPayload(stream), mek);
             await m.react("✅");
 
         } else if(type === "voice"){
-            await conn.sendMessage(from, {
-                audio: audioBuffer,
-                mimetype: "audio/mpeg",
+            const { stream } = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, {
+                ...audioPayload(stream),
                 ptt: false, // MP3 cannot be a WhatsApp voice note (needs OGG/Opus)
-                fileName: `${sanitizedTitle}.mp3`
-            }, { quoted: mek });
+            }, mek);
             await m.react("✅");
 
         } else if(type === "both"){
-            // .play: same buffer, audio first then document. No menu.
-            await conn.sendMessage(from, {
-                audio: audioBuffer,
-                mimetype: "audio/mpeg",
-                fileName: `${sanitizedTitle}.mp3`
-            }, { quoted: mek });
+            // .play: audio first, then document from a fresh stream. No menu.
+            const first = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, audioPayload(first.stream), mek);
             try {
-                await conn.sendMessage(from, {
-                    document: audioBuffer,
-                    fileName: `${sanitizedTitle}.mp3`,
-                    mimetype: "audio/mpeg",
-                    caption: `${sanitizedTitle}\n\n> ${config.FOOTER}`
-                }, { quoted: mek });
+                const second = await media.open();
+                await sendStreamed(conn, from, documentPayload(second.stream), mek);
             } catch (docError) {
                 console.log(docError);
                 await reply("⚠️ Audio sent, but the document copy failed.", "⚠️");
             }
             await m.react("✅");
         }
-
     } catch (e) {
         console.log(e);
         const reason = e?.response?.data?.error || e?.message || "";
@@ -597,45 +639,44 @@ cmd({
         const durationSec = parseInt(parts[parts.findIndex((part) => part.toLowerCase() === "both") + 1], 10) || 0;
         const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "video", 720);
 
-        let videoBuffer;
-        try {
-            videoBuffer = await fetchYoutubeMediaBuffer(downloadUrl);
-        } catch (error) {
-            // Refresh signed YouTube links once if the media host rejects the first request.
-            if (![403, 404, 410].includes(error?.response?.status)) throw error;
-            const refreshed = await downloadYoutubeFromPrinceApi(url, "video", 720);
-            videoBuffer = await fetchYoutubeMediaBuffer(refreshed.downloadUrl);
+        if(!downloadUrl){
+                reply(downUrlNotfound, "⁉️");
+                return
         }
-            
-            if(!downloadUrl){
-                    reply(downUrlNotfound, "⁉️");
-                    return
-            }
-            
-        await m.react("⬆️");
-            
+
+        // Stream host -> Baileys -> WhatsApp; never buffer the whole video.
+        const media = createYoutubeMediaOpener(url, "video", 720, downloadUrl);
+        const safeTitle = (apiTitle || 'YouTube Video').replace(/[<>:\"/\\|?*]/g, '').substring(0, 100);
+        const videoPayload = (stream) => ({ video: { stream }, caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` });
+        const documentPayload = (stream, title) => ({ document: { stream }, fileName: `${title}.mp4`, mimetype: "video/mp4", caption: `${title}\n\n> ${config.FOOTER}` });
+
         if(type === "video"){
-        
-        await conn.sendMessage(from, { video: videoBuffer, caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` }, { quoted: mek });
-        await m.react("✅");
-            
+            const { stream } = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, videoPayload(stream), mek);
+            await m.react("✅");
+
         } else if(type === "doc"){
-        
-        await conn.sendMessage(from, { document: videoBuffer, fileName: `${apiTitle || 'YouTube Video'}.mp4`, mimetype: "video/mp4", caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` }, { quoted: mek });
-        await m.react("✅");
-            
+            const { stream } = await media.open();
+            await m.react("⬆️");
+            await sendStreamed(conn, from, documentPayload(stream, apiTitle || 'YouTube Video'), mek);
+            await m.react("✅");
+
         } else if(type === "both"){
-            // .video: same buffer, video first then document. No menu.
+            // .video: video first, then document from a fresh stream. No menu.
             // Very long/large videos: document only, avoid double huge upload.
-            const safeTitle = (apiTitle || 'YouTube Video').replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
-            if (durationSec > 1200 || videoBuffer.length > 64 * 1024 * 1024) {
-                await conn.sendMessage(from, { document: videoBuffer, fileName: `${safeTitle}.mp4`, mimetype: "video/mp4", caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+            // Size comes from the stream's content-length, no buffering.
+            const first = await media.open();
+            await m.react("⬆️");
+            if (durationSec > 1200 || first.contentLength > 64 * 1024 * 1024) {
+                await sendStreamed(conn, from, documentPayload(first.stream, safeTitle), mek);
                 await reply("📄 Sent as document only (large video). Use .video1 for options.", "📄");
                 await m.react("✅");
             } else {
-                await conn.sendMessage(from, { video: videoBuffer, caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+                await sendStreamed(conn, from, { video: { stream: first.stream }, caption: `${safeTitle}\n\n> ${config.FOOTER}` }, mek);
                 try {
-                    await conn.sendMessage(from, { document: videoBuffer, fileName: `${safeTitle}.mp4`, mimetype: "video/mp4", caption: `${safeTitle}\n\n> ${config.FOOTER}` }, { quoted: mek });
+                    const second = await media.open();
+                    await sendStreamed(conn, from, documentPayload(second.stream, safeTitle), mek);
                 } catch (docError) {
                     console.log(docError);
                     await reply("⚠️ Video sent, but the document copy failed.", "⚠️");
@@ -643,7 +684,6 @@ cmd({
                 await m.react("✅");
             }
         }
-        
     } catch (e) {
         console.log(e);
         const reason = e?.response?.data?.error || e?.message || "";
@@ -654,7 +694,7 @@ cmd({
 });
 
 
-// Direct send: no menu, no info card. Audio/video + document from one download.
+// Direct send: no menu, no info card. Audio/video + document, each streamed.
 function parseDurationSeconds(value) {
     if (typeof value === "number") return value;
     const text = String(value || "").trim();
@@ -1643,26 +1683,15 @@ cmd({
         const fileName = (await file.loadAttributes()).name;
         const mimeType = mime.lookup(fileName) || 'application/octet-stream';
 
-        const chunks = [];
+        // Stream Mega -> Baileys; never hold the whole file in memory.
         const stream = file.download();
+        await sendStreamed(conn, from, { document: { stream },
+            fileName,
+            caption: config.FOOTER,
+            mimetype: mimeType
+        }, mek);
 
-        stream.on('data', (chunk) => chunks.push(chunk));
-        stream.on('end', async () => {
-            const buffer = Buffer.concat(chunks);
-
-            await conn.sendMessage(from, { document: buffer,
-                fileName,
-                caption: config.FOOTER,
-                mimetype: mimeType
-            }, { quoted: mek });
-
-            await conn.sendMessage(from, { react: { text: "✅", key: mek.key } });
-        });
-
-        stream.on('error', async (err) => {
-            console.error(err);
-            await reply(errorMgMega);
-        });
+        await conn.sendMessage(from, { react: { text: "✅", key: mek.key } });
 
     } catch (e) {
         console.error(e);
@@ -1695,19 +1724,15 @@ async (conn, mek, m, { from, args, reply, q }) => {
         for (const image of response.slice(0, 8)) {
             try {
                 // Download image with proper headers to avoid 403 errors
-                const imgResponse = await axios.get(image.url, {
-                    responseType: 'arraybuffer',
-                    timeout: 10000,
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
-                        'Referer': 'https://www.google.com/'
-                    }
-                });
-                
-                await conn.sendMessage(from, { image: Buffer.from(imgResponse.data),
+                const { stream } = await openMediaStream(image.url, {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
+                    'Referer': 'https://www.google.com/'
+                }, 10000);
+
+                await sendStreamed(conn, from, { image: { stream },
                     caption: `🔍 *Search:* ${q}\n\n${config.FOOTER}`
-                }, { quoted: mek });
+                }, mek);
                 
                 sentCount++;
                 if (sentCount >= 5) break; // Send max 5 images
@@ -2044,13 +2069,13 @@ async (conn, mek, m, { q, reply, from, prefix }) => {
           caption: `${filename}\n\n${config.CAPTION || config.FOOTER}`
         }, { quoted: mek });
       } catch (e) {
-        // Buffer fallback
-        const buffer = (await axios.get(url, { responseType: "arraybuffer" })).data;
-        await conn.sendMessage(from, { document: buffer,
+        // Stream fallback (host rejected WhatsApp fetching the URL itself)
+        const { stream } = await openMediaStream(url);
+        await sendStreamed(conn, from, { document: { stream },
           fileName: filename,
           mimetype: contentType,
           caption: `${filename}\n\n${config.CAPTION || config.FOOTER}`
-        }, { quoted: mek });
+        }, mek);
       }
 
       await conn.sendMessage(from, { delete: smsg.key });
