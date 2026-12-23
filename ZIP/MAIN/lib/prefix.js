@@ -62,10 +62,10 @@ function commandNameSet(commands) {
 //   name, known or not, matching previous behaviour).
 // - No-prefix mode: the first word must exactly match a registered command
 //   name/alias, so ordinary sentences never trigger commands.
-// - Recovery: with a non-dot prefix, a dotted registered command always
-//   works so the owner can never lock themselves out. In no-prefix mode
-//   dotted commands do NOT trigger (none means bare only) except
-//   ".prefix" itself, so the owner can still change back.
+// - Recovery: with a custom non-dot prefix, a dotted registered command
+//   always works so the owner can never lock themselves out. In
+//   no-prefix mode dotted commands never trigger, not even ".prefix"
+//   (none means bare only; bare "prefix ." changes back).
 function parseCommand(body, configuredPrefix, commands) {
     const text = String(body || "");
     const prefix = normalizePrefix(configuredPrefix);
@@ -104,17 +104,10 @@ function parseCommand(body, configuredPrefix, commands) {
         return notCmd;
     }
 
-    // No-prefix mode.
+    // No-prefix mode: bare commands only. A leading dot never triggers,
+    // including ".prefix" (bare "prefix ." changes back).
     const trimmed = text.trimStart();
-    if (trimmed.startsWith(".")) {
-        const rest = trimmed.slice(1).trimStart();
-        const command = (rest.split(/\s+/)[0] || "").toLowerCase();
-        // Only ".prefix" recovery; other dotted commands do not trigger.
-        if (command === "prefix" && names.has(command)) {
-            return finish(command, rest.slice(command.length), ".");
-        }
-        return notCmd;
-    }
+    if (trimmed.startsWith(".")) return notCmd;
     const firstWord = (trimmed.split(/\s+/)[0] || "").toLowerCase();
     if (firstWord && names.has(firstWord)) {
         return finish(firstWord, trimmed.slice(firstWord.length), "");

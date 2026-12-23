@@ -2568,7 +2568,9 @@ cmd(
                     `${prefix}prefix , - use ,play\n` +
                     `${prefix}prefix none - just say play\n` +
                     `${prefix}prefix . - back to dot\n\n` +
-                    `Recovery: .prefix always works.`,
+                    (current === "none"
+                        ? `Dot commands do not trigger in none mode.`
+                        : `Recovery: .prefix always works.`),
                 );
             }
             const check = validatePrefix(input);
@@ -2592,7 +2594,7 @@ cmd(
                     "✅ *No-prefix mode ON*\n\n" +
                     "Just say: play faded\n" +
                     "Dot commands will not trigger.\n" +
-                    "Change back: .prefix .",
+                    "Change back: prefix .",
                 );
             }
             return reply(
