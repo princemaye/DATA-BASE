@@ -514,7 +514,7 @@ cmd({
             });
 
             menuText += `║\n║ ${toSmallCaps("reply e.g. 1")}\n`;
-            menuText += `║ ${toSmallCaps("deploy")}: host.princetechn.com\n`;
+            menuText += `║ ${toSmallCaps("deploy")}: https://host.princetechn.com\n`;
             menuText += `╚══════════════════╝\n`;
             menuText += `> ${config.FOOTER}`;
 
@@ -905,8 +905,9 @@ cmd({
                 listMsg += `✧ ${prefix}${name}\n`;
             }
         }
-        listMsg += `\n✦ ${toBold("Deploy")}: host.princetechn.com\n`;
-        listMsg += `👑 ${config.FOOTER}`;
+        const cleanFooter = String(config.FOOTER || "").replace(/^[^\p{L}\p{N}>*]+/u, "").trim();
+        listMsg += `\n${toBold("Deploy")}: https://host.princetechn.com\n`;
+        listMsg += cleanFooter.startsWith(">") ? cleanFooter : `> ${cleanFooter}`;
 
         await conn.sendMessage(from, {
             image: { url: config.LOGO },
