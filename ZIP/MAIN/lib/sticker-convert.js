@@ -1,0 +1,206 @@
+// Video/GIF -> animated WhatsApp sticker and sticker -> video conversion.
+//
+// V6 (Testm Cmds/Sticker.js) preprocesses a replied video with ffmpeg and
+// lets wa-sticker-formatter build the animated WebP, retrying at lower
+// fps/quality when the result is too large. V5 used to encode libwebp_anim
+// itself and then feed that WebP back into wa-sticker-formatter, which
+// cannot take WebP input reliably (animated stickers came out broken or
+// flattened). Here the animated WebP from ffmpeg is sent as-is, with the
+// pack/author EXIF chunk appended directly (same layout V6's take/repack
+// helper writes), so frames are never re-encoded or lost.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, execSync } = require('child_process');
+
+function findFfmpeg() {
+    try {
+        const staticPath = require('ffmpeg-static');
+        if (staticPath && fs.existsSync(staticPath)) return staticPath;
+    } catch (_) {}
+    if (fs.existsSync('/app/vendor/ffmpeg/ffmpeg')) return '/app/vendor/ffmpeg/ffmpeg';
+    try { return execSync('which ffmpeg').toString().trim(); } catch (_) {}
+    return 'ffmpeg';
+}
+
+function runFfmpeg(ffmpegBin, args, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+        const proc = spawn(ffmpegBin, args);
+        let stderr = '';
+        const timer = setTimeout(() => {
+            try { proc.kill('SIGKILL'); } catch (_) {}
+            reject(new Error('ffmpeg timed out'));
+        }, timeoutMs);
+        if (proc.stderr) proc.stderr.on('data', (d) => { stderr += d; });
+        proc.on('error', (err) => { clearTimeout(timer); reject(err); });
+        proc.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) return resolve();
+            const tail = stderr.trim().split('\n').slice(-3).join(' ');
+            reject(new Error(`ffmpeg exited ${code}${tail ? `: ${tail}` : ''}`));
+        });
+    });
+}
+
+function isAnimatedWebp(buffer) {
+    if (!buffer || buffer.length < 50) return false;
+    if (buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+        buffer.toString('ascii', 8, 12) !== 'WEBP') return false;
+    return buffer.includes(Buffer.from('ANIM')) || buffer.includes(Buffer.from('ANMF'));
+}
+
+// Append/replace the WhatsApp sticker EXIF chunk (pack name + publisher)
+// without touching image data, so animated stickers keep their frames.
+function repackStickerExif(buffer, packName, authorName) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 12 ||
+        buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+        buffer.toString('ascii', 8, 12) !== 'WEBP') {
+        throw new Error('Not a WebP buffer');
+    }
+    const json = Buffer.from(JSON.stringify({
+        'sticker-pack-id': `prince-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        'sticker-pack-name': packName || 'Sticker',
+        'sticker-pack-publisher': authorName || 'Bot',
+        emojis: ['🤩', '🎉'],
+    }));
+    const exifHeader = Buffer.from([
+        0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
+    ]);
+    exifHeader.writeUInt32LE(json.length, 14);
+    const exifPayload = Buffer.concat([exifHeader, json]);
+
+    const chunks = [];
+    let vp8xIndex = -1;
+    let offset = 12;
+    while (offset + 8 <= buffer.length) {
+        const fourcc = buffer.toString('ascii', offset, offset + 4);
+        const size = buffer.readUInt32LE(offset + 4);
+        const total = 8 + size + (size % 2);
+        if (offset + total > buffer.length) throw new Error('Corrupt WebP chunk');
+        if (fourcc !== 'EXIF') {
+            if (fourcc === 'VP8X') vp8xIndex = chunks.length;
+            chunks.push(buffer.subarray(offset, offset + total));
+        }
+        offset += total;
+    }
+    if (!chunks.length) throw new Error('No WebP chunks found');
+    // ffmpeg libwebp_anim output and WhatsApp stickers carry VP8X; without
+    // it an EXIF chunk is not valid, so leave such buffers untouched.
+    if (vp8xIndex < 0) return buffer;
+    const vp8x = Buffer.from(chunks[vp8xIndex]);
+    vp8x[8] = vp8x[8] | 0x08; // EXIF flag
+    chunks[vp8xIndex] = vp8x;
+
+    const exifChunkHeader = Buffer.alloc(8);
+    exifChunkHeader.write('EXIF', 0, 'ascii');
+    exifChunkHeader.writeUInt32LE(exifPayload.length, 4);
+    chunks.push(exifPayload.length % 2
+        ? Buffer.concat([exifChunkHeader, exifPayload, Buffer.from([0])])
+        : Buffer.concat([exifChunkHeader, exifPayload]));
+
+    const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), ...chunks]);
+    const riffHeader = Buffer.alloc(8);
+    riffHeader.write('RIFF', 0, 'ascii');
+    riffHeader.writeUInt32LE(body.length, 4);
+    return Buffer.concat([riffHeader, body]);
+}
+
+const STICKER_MAX_BYTES = 1024 * 1024; // WhatsApp animated sticker ceiling
+const STICKER_RETRY_BYTES = 950 * 1024;
+
+// Replied video/GIF -> animated sticker. Caps at 6s like V6, 512x512,
+// retries at lower fps/quality/duration while the result is too large.
+async function videoToAnimatedSticker(buffer, { pack, author, crop = false, ffmpegBin = findFfmpeg() } = {}) {
+    if (!buffer?.length) throw new Error('Empty media buffer');
+    const attempts = [
+        { fps: 12, quality: 55, seconds: 6 },
+        { fps: 8, quality: 35, seconds: 6 },
+        { fps: 5, quality: 25, seconds: 4 },
+    ];
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const tmpIn = path.join(os.tmpdir(), `stk_in_${id}`);
+    fs.writeFileSync(tmpIn, buffer);
+    try {
+        let best = null;
+        for (const { fps, quality, seconds } of attempts) {
+            const tmpOut = path.join(os.tmpdir(), `stk_out_${id}_${fps}.webp`);
+            const filter = crop
+                ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase,crop=512:512`
+                : `fps=${fps},scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+            try {
+                await runFfmpeg(ffmpegBin, [
+                    '-y', '-i', tmpIn,
+                    '-t', String(seconds),
+                    '-vf', filter,
+                    '-an',
+                    '-vcodec', 'libwebp_anim',
+                    '-loop', '0',
+                    '-compression_level', '6',
+                    '-quality', String(quality),
+                    '-preset', 'icon',
+                    tmpOut,
+                ]);
+                const webp = fs.readFileSync(tmpOut);
+                if (!isAnimatedWebp(webp)) throw new Error('Conversion produced no animated WebP');
+                best = repackStickerExif(webp, pack, author);
+                if (best.length <= STICKER_RETRY_BYTES) return best;
+            } finally {
+                try { fs.unlinkSync(tmpOut); } catch (_) {}
+            }
+        }
+        if (best && best.length <= STICKER_MAX_BYTES) return best;
+        throw new Error('Sticker too large. Try a shorter clip.');
+    } finally {
+        try { fs.unlinkSync(tmpIn); } catch (_) {}
+    }
+}
+
+// Replied sticker -> video (animated) or image (static), V6 .tovideo
+// behavior. ffmpeg decodes animated WebP directly, no frame extraction.
+async function stickerToVideoOrImage(buffer, { ffmpegBin = findFfmpeg() } = {}) {
+    if (!buffer?.length) throw new Error('Empty media buffer');
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const tmpIn = path.join(os.tmpdir(), `tov_stk_${id}.webp`);
+    fs.writeFileSync(tmpIn, buffer);
+    try {
+        if (!isAnimatedWebp(buffer)) {
+            const tmpOut = path.join(os.tmpdir(), `tov_stk_${id}.png`);
+            try {
+                await runFfmpeg(ffmpegBin, ['-y', '-i', tmpIn, '-frames:v', '1', tmpOut]);
+                return { kind: 'image', buffer: fs.readFileSync(tmpOut) };
+            } finally {
+                try { fs.unlinkSync(tmpOut); } catch (_) {}
+            }
+        }
+        const tmpOut = path.join(os.tmpdir(), `tov_stk_${id}.mp4`);
+        try {
+            await runFfmpeg(ffmpegBin, [
+                '-y', '-ignore_loop', '1', '-i', tmpIn,
+                '-t', '10',
+                '-vf', 'fps=15,scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                '-an',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+                '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart',
+                tmpOut,
+            ]);
+            return { kind: 'video', buffer: fs.readFileSync(tmpOut) };
+        } finally {
+            try { fs.unlinkSync(tmpOut); } catch (_) {}
+        }
+    } finally {
+        try { fs.unlinkSync(tmpIn); } catch (_) {}
+    }
+}
+
+module.exports = {
+    findFfmpeg,
+    isAnimatedWebp,
+    repackStickerExif,
+    videoToAnimatedSticker,
+    stickerToVideoOrImage,
+    STICKER_MAX_BYTES,
+};

@@ -3145,6 +3145,241 @@ cmd(
     },
 );
 
+
+// ── Chat management (ported from V6 Testm Cmds/Owner.js) ─────────────────
+// Pin/unpin a replied message, pin/unpin/archive/unarchive/clear/mute the
+// chat itself on the bot account. Chat actions use the Baileys chatModify
+// helpers when present (prince-baileys), else raw chatModify app-state
+// patches, exactly like V6. Owner-only (pin message also allows group
+// admins, as in V6), confirmation is a ✅ reaction only.
+function chatTargetJid(from, q) {
+    const match = String(q || "").match(/(\d{6,}(-\d+)?@g\.us|\d{6,}@(s\.whatsapp\.net|lid))/);
+    return match ? match[0] : from;
+}
+
+function chatLastMessages(mek) {
+    return mek?.key ? [{ key: mek.key, messageTimestamp: mek.messageTimestamp }] : undefined;
+}
+
+async function modifyChat(conn, jid, mek, action) {
+    const recent = chatLastMessages(mek);
+    if (typeof conn[action.method] === "function") {
+        await conn[action.method](jid, ...action.args(recent));
+    } else {
+        await conn.chatModify(action.mod(recent), jid);
+    }
+}
+
+async function reactDone(conn, mek, m) {
+    try {
+        if (typeof m?.react === "function") return await m.react("✅");
+    } catch (_) {}
+    try { await conn.sendMessage(mek.key.remoteJid, { react: { text: "✅", key: mek.key } }); } catch (_) {}
+}
+
+function quotedMessageKey(from, quoted) {
+    if (quoted?.fakeObj?.key?.id) return quoted.fakeObj.key;
+    if (quoted?.key?.id) return quoted.key;
+    if (quoted?.id) {
+        return {
+            remoteJid: from,
+            fromMe: !!quoted.fromMe,
+            id: quoted.id,
+            participant: quoted.sender || quoted.participant,
+        };
+    }
+    return null;
+}
+
+const PIN_DURATIONS = {
+    "1": { seconds: 86400, label: "1 day" },
+    "2": { seconds: 604800, label: "7 days" },
+    "3": { seconds: 2592000, label: "30 days" },
+};
+
+function pinMessageGuard({ isGroup, isAdmins, isBotAdmins, isOwners }) {
+    if (isOwners) return null;
+    if (isGroup) {
+        if (!isAdmins) return "❌ Only group admins can do that!";
+        if (!isBotAdmins) return "❌ This bot is not an admin";
+        return null;
+    }
+    return ownerMg;
+}
+
+cmd(
+    {
+        pattern: "pin",
+        alias: ["pinmsg", "pinmessage"],
+        desc: "Pin a replied message (1 = 1 day, 2 = 7 days, 3 = 30 days)",
+        category: "owner",
+        use: ".pin 1 (reply to message)",
+        react: "📌",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, q, reply, quoted, isGroup, isAdmins, isBotAdmins, isOwners }) => {
+        try {
+            const problem = pinMessageGuard({ isGroup, isAdmins, isBotAdmins, isOwners });
+            if (problem) return reply(problem);
+            const key = quotedMessageKey(from, m.quoted || quoted);
+            if (!key) return reply("❌ Reply to a message to pin it!");
+            const choice = String(q || "").trim().split(/\s+/)[0];
+            const selected = PIN_DURATIONS[choice];
+            if (!selected) {
+                return reply(
+                    "⏱️ Specify the duration!\n\n*Options:*\n" +
+                    "• .pin 1 = 1 day\n• .pin 2 = 7 days\n• .pin 3 = 30 days"
+                );
+            }
+            await conn.sendMessage(from, { pin: key, type: 1, time: selected.seconds });
+            await reactDone(conn, mek, m);
+        } catch (e) {
+            console.log("Pin error:", e.message || e);
+            reply("❌ Failed to pin the message.");
+        }
+    },
+);
+
+cmd(
+    {
+        pattern: "unpin",
+        alias: ["unpinmsg", "unpinmessage"],
+        desc: "Unpin a replied message",
+        category: "owner",
+        use: ".unpin (reply to pinned message)",
+        react: "📍",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, reply, quoted, isGroup, isAdmins, isBotAdmins, isOwners }) => {
+        try {
+            const problem = pinMessageGuard({ isGroup, isAdmins, isBotAdmins, isOwners });
+            if (problem) return reply(problem);
+            const key = quotedMessageKey(from, m.quoted || quoted);
+            if (!key) return reply("❌ Reply to the pinned message to unpin it!");
+            await conn.sendMessage(from, { pin: key, type: 2 });
+            await reactDone(conn, mek, m);
+        } catch (e) {
+            console.log("Unpin error:", e.message || e);
+            reply("❌ Failed to unpin the message.");
+        }
+    },
+);
+
+function chatManageCmd({ pattern, alias, desc, use, react, action, guard }) {
+    cmd(
+        { pattern, alias, desc, category: "owner", use, react, filename: __filename },
+        async (conn, mek, m, { from, q, reply, isOwners }) => {
+            try {
+                if (!isOwners) return reply(ownerMg);
+                const jid = chatTargetJid(from, q);
+                if (guard) {
+                    const problem = guard(jid, q);
+                    if (problem) return reply(problem);
+                }
+                await modifyChat(conn, jid, mek, action(q, jid));
+                await reactDone(conn, mek, m);
+            } catch (e) {
+                console.log(`${pattern} error:`, e.message || e);
+                reply(`❌ Failed: ${String(e.message || e).slice(0, 160)}`);
+            }
+        },
+    );
+}
+
+chatManageCmd({
+    pattern: "pinchat",
+    alias: ["pinthischat"],
+    desc: "Pin this chat to the top of the chat list (off = unpin)",
+    use: ".pinchat",
+    react: "📌",
+    action: (q) => {
+        const pin = !/\boff\b/i.test(q || "");
+        return { method: "pinChat", args: () => [pin], mod: () => ({ pin }) };
+    },
+});
+
+chatManageCmd({
+    pattern: "unpinchat",
+    alias: ["unpinthischat"],
+    desc: "Unpin this chat from the top of the chat list",
+    use: ".unpinchat",
+    react: "📍",
+    action: () => ({ method: "pinChat", args: () => [false], mod: () => ({ pin: false }) }),
+});
+
+chatManageCmd({
+    pattern: "archive",
+    alias: ["archivechat"],
+    desc: "Archive this chat (off = unarchive)",
+    use: ".archive",
+    react: "🗄️",
+    guard: (jid) => (jid.endsWith("@broadcast") || jid.endsWith("@newsletter"))
+        ? "❌ This type of chat cannot be archived." : null,
+    action: (q) => {
+        const archive = !/\boff\b/i.test(q || "");
+        return {
+            method: "archiveChat",
+            args: (recent) => [archive, recent],
+            mod: (recent) => ({ archive, lastMessages: recent }),
+        };
+    },
+});
+
+chatManageCmd({
+    pattern: "unarchive",
+    alias: ["unarchivechat"],
+    desc: "Unarchive this chat",
+    use: ".unarchive",
+    react: "📂",
+    action: () => ({
+        method: "archiveChat",
+        args: () => [false],
+        mod: () => ({ archive: false }),
+    }),
+});
+
+chatManageCmd({
+    pattern: "clearchat",
+    alias: ["wipe", "clearview"],
+    desc: "Clear all messages in this chat (bot account side)",
+    use: ".clearchat",
+    react: "🧹",
+    action: () => ({
+        method: "clearChat",
+        args: (recent) => [recent],
+        mod: (recent) => ({ clear: true, lastMessages: recent }),
+    }),
+});
+
+chatManageCmd({
+    pattern: "mutechat",
+    alias: [],
+    desc: "Mute this chat: .mutechat (8 hours), .mutechat <hours>, .mutechat always",
+    use: ".mutechat 8",
+    react: "🔇",
+    action: (q, jid) => {
+        const arg = String(q || "").replace(jid, "").trim().toLowerCase();
+        let muteEnd;
+        if (arg === "always") {
+            muteEnd = Date.now() + 10 * 365 * 24 * 60 * 60 * 1000;
+        } else {
+            const hours = parseFloat(arg) || 8;
+            if (hours <= 0 || hours > 24 * 365) throw new Error("Hours must be between 1 and 8760, or use 'always'.");
+            muteEnd = Date.now() + hours * 60 * 60 * 1000;
+        }
+        return { method: "__chatModifyOnly", args: () => [], mod: () => ({ mute: muteEnd }) };
+    },
+});
+
+chatManageCmd({
+    pattern: "unmutechat",
+    alias: [],
+    desc: "Unmute this chat",
+    use: ".unmutechat",
+    react: "🔊",
+    action: () => ({ method: "__chatModifyOnly", args: () => [], mod: () => ({ mute: null }) }),
+});
+
 // Update the auto-reply handler to use GitHubDB
 cmd(
     {

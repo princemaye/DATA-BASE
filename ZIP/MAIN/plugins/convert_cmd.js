@@ -39,6 +39,7 @@ const { image2url } = require('@dark-yasiya/imgbb.js');
 const fileType = require("file-type");
 const { getContentType, downloadContentFromMessage } = require('prince-baileys');
 const { Sticker, createSticker, StickerTypes } = require("wa-sticker-formatter");
+const { videoToAnimatedSticker, stickerToVideoOrImage, isAnimatedWebp, repackStickerExif } = require("../lib/sticker-convert");
 const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, uploadToPone, uploadToCatbox} = require('../lib/functions');
 
 const { TempMail } = require("tempmail.lol");
@@ -1017,86 +1018,71 @@ async(conn, mek, m, { body, args, reply, q, from }) => {
 cmd({
     pattern: "sticker",
     react: "🖼️",
-    alias: ["s", "stic"],
-    desc: "Converts a replied image/video/sticker to a sticker.",
+    alias: ["s", "stic", "stik"],
+    desc: "Converts a replied image/video/gif/sticker to a sticker.",
     category: "convert",
-    use: "sticker <Reply to image/video/sticker>",
+    use: "sticker <Reply to image/video/gif/sticker>",
     filename: __filename
 },
 async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
     try {
+        const quotedMsg = m.quoted?.download ? m.quoted : quoted;
+        const type = quotedMsg?.type || quotedMsg?.mtype ||
+            getContentType(quotedMsg?.message || quotedMsg) || "";
+        const mime = String(quotedMsg?.msg?.mimetype || quotedMsg?.mimetype || "").toLowerCase();
+        const isQuotedImage = type === 'imageMessage' || mime.startsWith('image/');
+        const isQuotedSticker = type === 'stickerMessage' || mime === 'image/webp';
+        const isQuotedVideo = type === 'videoMessage' || mime.startsWith('video/') || mime === 'image/gif';
 
-        const type = getContentType(m.quoted);
-        const isQuotedImage = quoted && type === 'imageMessage';
-        const isQuotedSticker = quoted && type === 'stickerMessage';
-        const isQuotedVideo = quoted && type === 'videoMessage';
+        if (!quotedMsg?.download || (!isQuotedImage && !isQuotedSticker && !isQuotedVideo)) {
+            return reply("❌ Please reply to an image, video, gif or sticker!");
+        }
 
-        if (isQuotedImage || isQuotedSticker || isQuotedVideo) {
-            const buffer = await quoted.download();
-            const cropOption = q && q.includes("--crop") ? StickerTypes.CROPPED : StickerTypes.FULL;
-            const packName  = q ? q.replace("--crop", "").trim() : pushname;
-            const stickerOpts = {
+        // V6 limits for video stickers: max 8MB / 10 seconds.
+        if (isQuotedVideo && !isQuotedSticker) {
+            const seconds = Number(quotedMsg.msg?.seconds || quotedMsg.seconds || 0);
+            const declaredSize = Number(quotedMsg.msg?.fileLength || quotedMsg.fileLength || 0);
+            if (seconds > 10) return reply(`❌ Video too long (${seconds}s). Max is 10 seconds.`);
+            if (declaredSize > 8 * 1024 * 1024) {
+                return reply(`❌ Video too large (${(declaredSize / 1048576).toFixed(1)} MB). Max is 8 MB.`);
+            }
+        }
+
+        const buffer = await quotedMsg.download();
+        if (!buffer?.length) return reply("❌ Failed to download the media.");
+        const crop = !!(q && q.includes("--crop"));
+        const packName = (q ? q.replace("--crop", "").trim() : "") || pushname || "Sticker";
+        const author = `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`;
+
+        let stickerBuffer;
+        if (isQuotedVideo && !isQuotedSticker) {
+            // Video/GIF -> animated sticker (V6 behavior): ffmpeg animated
+            // WebP with size retries, EXIF pack/author appended directly.
+            // Never feed WebP back into wa-sticker-formatter.
+            stickerBuffer = await videoToAnimatedSticker(buffer, {
+                pack: packName, author, crop, ffmpegBin,
+            });
+        } else if (isQuotedSticker && isAnimatedWebp(buffer)) {
+            // Animated sticker: re-pack metadata only, frames untouched.
+            stickerBuffer = repackStickerExif(buffer, packName, author);
+        } else {
+            const sticker = new Sticker(buffer, {
                 pack: packName,
-                author: `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"} `,
-                type: cropOption,
+                author,
+                type: crop ? StickerTypes.CROPPED : StickerTypes.FULL,
                 categories: ["🤩", "🎉"],
                 quality: 50,
                 background: "transparent"
-            };
-
-            let inputBuffer = buffer;
-
-            if (isQuotedVideo) {
-                // For video: ffmpeg → animated WebP directly, then send as sticker
-                // Bypasses wa-sticker-formatter (which can't take WebP as input)
-                const tmpIn  = path.join(os.tmpdir(), `stk_in_${Date.now()}.mp4`);
-                const tmpOut = path.join(os.tmpdir(), `stk_out_${Date.now()}.webp`);
-                fs.writeFileSync(tmpIn, buffer);
-
-                await new Promise((resolve, reject) => {
-                    const proc = spawn(ffmpegBin, [
-                        '-i', tmpIn,
-                        '-t', '6',
-                        '-vf', 'scale=512:512:flags=lanczos:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black',
-                        '-r', '12',
-                        '-vcodec', 'libwebp_anim',
-                        '-loop', '0',
-                        '-compression_level', '6',
-                        '-quality', '50',
-                        '-preset', 'icon',
-                        '-an',
-                        '-y', tmpOut
-                    ]);
-                    proc.on('close', code => {
-                        try { fs.unlinkSync(tmpIn); } catch (_) {}
-                        code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`));
-                    });
-                    proc.on('error', err => {
-                        try { fs.unlinkSync(tmpIn); } catch (_) {}
-                        reject(err);
-                    });
-                });
-
-                const webpBuffer = fs.readFileSync(tmpOut);
-                try { fs.unlinkSync(tmpOut); } catch (_) {}
-                // Add pack/author metadata via wa-sticker-formatter
-                const vidSticker = new Sticker(webpBuffer, stickerOpts);
-                const vidStickerBuf = await vidSticker.toBuffer();
-                return await conn.sendMessage(from, { sticker: vidStickerBuf }, { quoted: mek });
-            }
-
-            const sticker = new Sticker(inputBuffer, stickerOpts);
-            const stickerBuffer = await sticker.toBuffer();
-            await conn.sendMessage(from, { sticker: stickerBuffer }, { quoted: mek });
-
-        } else {
-            await reply("❌ Please reply to an image, video or sticker!");
+            });
+            stickerBuffer = await sticker.toBuffer();
         }
-            
+        await conn.sendMessage(from, { sticker: stickerBuffer }, { quoted: mek });
     } catch (e) {
         console.log("Sticker Error:", e?.message || e);
         await conn.sendMessage(from, { react: { text: '❌', key: mek.key } });
-        await reply("❌ Failed to create sticker.");
+        await reply(/too large/i.test(e?.message || "")
+            ? "❌ Sticker too large. Try a shorter clip."
+            : "❌ Failed to create sticker.");
     }
 });
 
@@ -1415,37 +1401,58 @@ async function toVideo(audioBuffer) {
 
 cmd({
     pattern: "tovideo",
-    alias: ["tomp4", "tovid", "toblackscreen", "blackscreen"],
+    alias: ["tomp4", "tovid", "stickertomp4", "toblackscreen", "blackscreen"],
     react: "🎥",
-    desc: "Convert a replied audio message to an MP4 video with black screen.",
+    desc: "Convert a replied sticker to video (static sticker to image), or audio to MP4.",
     category: "convert",
-    use: "tovideo <reply to audio>",
+    use: "tovideo <reply to sticker or audio>",
     filename: __filename
-}, async (conn, mek, m, { from, reply }) => {
+}, async (conn, mek, m, { from, reply, quoted }) => {
     try {
-        const type = getContentType(m.quoted);
-        if (!m.quoted || type !== 'audioMessage') {
-            return reply("❌ Please reply to an audio message.");
+        const quotedMsg = m.quoted?.download ? m.quoted : quoted;
+        const type = quotedMsg?.type || quotedMsg?.mtype ||
+            getContentType(quotedMsg?.message || quotedMsg) || "";
+        const mime = String(quotedMsg?.msg?.mimetype || quotedMsg?.mimetype || "").toLowerCase();
+        const isSticker = type === 'stickerMessage' || mime === 'image/webp';
+        const isAudio = type === 'audioMessage' || mime.startsWith('audio/');
+
+        if (!quotedMsg?.download || (!isSticker && !isAudio)) {
+            return reply("❌ Please reply to a sticker or an audio message.");
         }
 
-        const audioBuf = await m.quoted.download();
-        if (!audioBuf) return reply("❌ Failed to download the audio.");
+        const buffer = await quotedMsg.download();
+        if (!buffer?.length) return reply("❌ Failed to download the media.");
 
-        const videoBuf = await toVideo(audioBuf);
+        if (isSticker) {
+            // V6 behavior: animated sticker -> MP4 video, static -> image.
+            const result = await stickerToVideoOrImage(buffer, { ffmpegBin });
+            if (result.kind === 'video') {
+                await conn.sendMessage(from, {
+                    video: result.buffer,
+                    mimetype: "video/mp4",
+                    caption: `> ${config.FOOTER}`
+                }, { quoted: mek });
+            } else {
+                await conn.sendMessage(from, {
+                    image: result.buffer,
+                    caption: `> ${config.FOOTER}`
+                }, { quoted: mek });
+            }
+            return;
+        }
 
+        const videoBuf = await toVideo(buffer);
         await conn.sendMessage(from, {
             video: videoBuf,
             mimetype: "video/mp4",
-            caption: `Converted Video 🎥\n\n${config.FOOTER}`
+            caption: `> ${config.FOOTER}`
         }, { quoted: mek });
-
     } catch (e) {
         console.log("toVideo Error:", e.message || e);
         await conn.sendMessage(from, { react: { text: '❌', key: mek.key } });
-        await reply("❌ Failed to convert audio to video.");
+        await reply("❌ Failed to convert to video.");
     }
 });
-
 
 
 cmd({
