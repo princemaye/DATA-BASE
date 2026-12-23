@@ -905,7 +905,8 @@ cmd({
                 listMsg += `✧ ${prefix}${name}\n`;
             }
         }
-        listMsg += `\n👑 ${config.FOOTER}`;
+        listMsg += `\n✦ ${toBold("Deploy")}: host.princetechn.com\n`;
+        listMsg += `👑 ${config.FOOTER}`;
 
         await conn.sendMessage(from, {
             image: { url: config.LOGO },
