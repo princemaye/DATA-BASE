@@ -480,8 +480,12 @@ cmd({
 
 
 // ============================= LOGO MAKER =============================
-const LOGO_POPULAR = ["hacker", "neon", "gold", "galaxy", "mascot", "glitch",
-    "fire", "dragonball", "naruto", "football", "royal", "chrome"];
+// Every style is its own command (.hacker Prince, .gold Prince) so users
+// see each logo singularly in the menu instead of needing to know style
+// names for .logo <style> <text> (kept working too).
+const { LOGO_STYLES } = require("../lib/logo-styles");
+const LOGO_POPULAR = ["hacker", "neon-light", "gold", "galaxy", "mascot",
+    "glitch", "flame", "dragonball", "naruto", "footballlogo", "royal", "chrome"];
 let logoStylesCache = null;
 
 async function fetchLogoStyles() {
@@ -498,21 +502,41 @@ function parseLogoArgs(q) {
     return { style, text: head.join(" "), text2: parts[1] || "" };
 }
 
+// Command name for a style: same as the style except collisions
+// (football -> footballlogo). Live-list styles not in the static
+// registry fall back to their style name.
+function logoCommandName(style) {
+    const known = LOGO_STYLES.find((s) => s.name === style?.name);
+    return known ? known.command : style?.name;
+}
+
 function formatLogoList(styles) {
     const groups = {};
-    for (const s of styles) (groups[s.group || "other"] ||= []).push(s.name);
-    let text = `🎨 *LOGO STYLES (${styles.length})*\nUse: .logo <style> <text>`;
+    for (const s of styles) (groups[s.group || "other"] ||= []).push(logoCommandName(s));
+    let text = `🎨 *LOGO COMMANDS (${styles.length})*\nEach style is its own command: .<style> <text>`;
     for (const [group, names] of Object.entries(groups)) {
-        text += `\n\n*${group.toUpperCase()}*\n${names.join(", ")}`;
+        text += `\n\n*${group.toUpperCase()}*\n${names.map((n) => `.${n}`).join(", ")}`;
     }
-    return text + `\n\nExample: .logo hacker Prince\n> ${config.FOOTER}`;
+    return text + `\n\nExample: .hacker Prince\nTwo lines: .mascot Prince | Tech\n> ${config.FOOTER}`;
+}
+
+async function sendLogo(conn, mek, m, { from, reply }, style, text, text2) {
+    await m.react("⏳");
+    const result = await princeApi(`/logo/${encodeURIComponent(style)}`,
+        { text, ...(text2 ? { text2 } : {}) }, 120000);
+    if (!result?.image_url) throw new Error("API returned no image");
+    await m.react("✅");
+    return conn.sendMessage(from, {
+        image: { url: result.image_url },
+        caption: `🎨 *${result.title || style}*\n> ${config.FOOTER}`,
+    }, { quoted: mek });
 }
 
 cmd({
     pattern: "logo",
-    alias: ["logomaker", "textlogo"],
+    alias: ["logomaker"],
     react: "🎨",
-    desc: "Create a logo: .logo <style> <text> (styles: .logos)",
+    desc: "Create a logo: .logo <style> <text> (or .<style> <text>, list: .logos)",
     category: "logo",
     use: "logo hacker Prince",
     filename: __filename
@@ -520,17 +544,9 @@ cmd({
     try {
         const { style, text, text2 } = parseLogoArgs(q);
         if (!style || !text) {
-            return reply(`🎨 *Logo Maker*\nUse: .logo <style> <text>\nExample: .logo hacker Prince\nTwo lines: .logo mascot Prince | Tech\n\nPopular: ${LOGO_POPULAR.join(", ")}\nAll styles: .logos`);
+            return reply(`🎨 *Logo Maker*\nEach style is its own command:\n.hacker Prince\n.gold Prince\n.mascot Prince | Tech\n\nOr: .logo <style> <text>\nPopular: ${LOGO_POPULAR.map((n) => `.${n}`).join(", ")}\nAll logo commands: .logos`);
         }
-        await m.react("⏳");
-        const result = await princeApi(`/logo/${encodeURIComponent(style)}`,
-            { text, ...(text2 ? { text2 } : {}) }, 120000);
-        if (!result?.image_url) throw new Error("API returned no image");
-        await m.react("✅");
-        return conn.sendMessage(from, {
-            image: { url: result.image_url },
-            caption: `🎨 *${result.title || style}*\n> ${config.FOOTER}`,
-        }, { quoted: mek });
+        return await sendLogo(conn, mek, m, { from, reply }, style, text, text2);
     } catch (e) {
         console.error("logo error:", e.message);
         try { await m.react("❌"); } catch (_) {}
@@ -540,11 +556,11 @@ cmd({
             try {
                 const styles = await fetchLogoStyles();
                 const { style } = parseLogoArgs(q);
-                const hits = styles.map((s) => s.name)
+                const hits = styles.map((s) => logoCommandName(s))
                     .filter((n) => n.includes(style) || style.includes(n)).slice(0, 8);
-                if (hits.length) similar = `\nSimilar: ${hits.join(", ")}`;
+                if (hits.length) similar = `\nSimilar: ${hits.map((n) => `.${n}`).join(", ")}`;
             } catch (_) {}
-            return reply(`❌ Unknown style.${similar}\nAll styles: .logos`);
+            return reply(`❌ Unknown style.${similar}\nAll logo commands: .logos`);
         }
         return reply(`❌ Logo failed: ${msg}`);
     }
@@ -554,7 +570,7 @@ cmd({
     pattern: "logos",
     alias: ["logolist", "logostyles"],
     react: "🎨",
-    desc: "List all logo styles for .logo",
+    desc: "List all logo commands",
     category: "logo",
     use: "logos",
     filename: __filename
@@ -569,4 +585,33 @@ cmd({
     }
 });
 
-module.exports = { parseNewsArgs, formatNews, parseLogoArgs, formatLogoList };
+// One command per style, all sharing sendLogo. Two/three-line styles
+// take extra lines after a pipe: .mascot Prince | Tech
+for (const style of LOGO_STYLES) {
+    cmd({
+        pattern: style.command,
+        react: "🎨",
+        desc: `Create ${style.title} logo`,
+        category: "logo",
+        use: style.texts > 1 ? `${style.command} Prince | Tech` : `${style.command} Prince`,
+        filename: __filename
+    }, async (conn, mek, m, { from, q, reply }) => {
+        try {
+            const parts = String(q || "").split("|").map((x) => x.trim());
+            const text = parts[0] || "";
+            const text2 = parts[1] || "";
+            if (!text) {
+                return reply(style.texts > 1
+                    ? `🎨 *${style.title}*\nUse: .${style.command} <text> | <text2>\nExample: .${style.command} Prince | Tech`
+                    : `🎨 *${style.title}*\nUse: .${style.command} <text>\nExample: .${style.command} Prince`);
+            }
+            return await sendLogo(conn, mek, m, { from, reply }, style.name, text, text2);
+        } catch (e) {
+            console.error(`${style.command} logo error:`, e.message);
+            try { await m.react("❌"); } catch (_) {}
+            return reply(`❌ Logo failed: ${apiError(e)}`);
+        }
+    });
+}
+
+module.exports = { parseNewsArgs, formatNews, parseLogoArgs, formatLogoList, logoCommandName };

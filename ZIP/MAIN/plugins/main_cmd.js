@@ -9,8 +9,6 @@ const si = require('systeminformation');
 const emojiRegex = require('emoji-regex').default;
 const { storenumrepdata } = require('../lib/numreply-db');
 const { displayPrefix } = require('../lib/prefix');
-const { fetchLogoStyles, formatLogoStylesSection } = require('../lib/logo-menu');
-const { PRINCE_API_KEY } = require('../lib/prince-api');
 
 
 const DBM = require("../lib/database");
@@ -604,11 +602,10 @@ cmd({
             responseMsg += `⚠️ No commands found under *${cat}* category!\n`;
         }
 
-        // Logo category has only .logo/.logos commands; list every logo
-        // style grouped so users can see what to type.
+        // Every logo style is its own command above; just show how to use one.
         if (cat === "logo") {
-            const styles = await fetchLogoStyles({ fetchImpl: fetch, apiKey: PRINCE_API_KEY });
-            responseMsg += formatLogoStylesSection(styles, prefix || ".");
+            const p = prefix || ".";
+            responseMsg += `\n┃ Each style is a command:\n┃ ${p}hacker Prince\n┃ ${p}mascot Prince | Tech\n`;
         }
 
         responseMsg += `\n${config.FOOTER}`;
