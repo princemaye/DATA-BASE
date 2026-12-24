@@ -46,7 +46,7 @@ cmd({
     if (!valid) {
         return reply(
             `📌 Usage: ${prefix || "."}channelreact <channel post url> [emojis]\n` +
-            `Example: ${prefix || "."}channelreact https://whatsapp.com/channel/0029VbBy7DlGZNCnNNoB0Q12/1 🔥❤️😂`
+            `Example: ${prefix || "."}channelreact https://whatsapp.com/channel/0029Vb7kp5f7YSdDB0NKzA3W/178 ❤️🥳💃`
         );
     }
     try {
