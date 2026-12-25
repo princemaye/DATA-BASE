@@ -41,7 +41,15 @@ const fileType = require("file-type");
 const { getContentType, downloadContentFromMessage } = require('prince-baileys');
 const { Sticker, createSticker, StickerTypes } = require("wa-sticker-formatter");
 const { videoToAnimatedSticker, stickerToVideoOrImage, isAnimatedWebp, repackStickerExif } = require("../lib/sticker-convert");
-const { extractStickerAudio, sendSoundSticker, parseStickerArgs } = require("../lib/sound-sticker");
+const { extractStickerAudio, sendSoundSticker, parseStickerArgs, extractSoundSticker } = require("../lib/sound-sticker");
+
+// Download one embedded media part (e.g. a sound sticker's audio).
+async function downloadEmbeddedMedia(mediaMessage, kind) {
+    const stream = await downloadContentFromMessage(mediaMessage, kind);
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return Buffer.concat(chunks);
+}
 const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, fetchJson, uploadToPone, uploadToCatbox} = require('../lib/functions');
 
 const { TempMail } = require("tempmail.lol");
@@ -1129,7 +1137,7 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
             getContentType(quotedMsg?.message || quotedMsg) || "";
         const mime = String(quotedMsg?.msg?.mimetype || quotedMsg?.mimetype || "").toLowerCase();
         const isQuotedImage = type === 'imageMessage' || mime.startsWith('image/');
-        const isQuotedSticker = type === 'stickerMessage' || mime === 'image/webp';
+        const isQuotedSticker = type === 'stickerMessage' || type === 'audioStickerMessage' || mime === 'image/webp';
         const isQuotedVideo = type === 'videoMessage' || mime.startsWith('video/') || mime === 'image/gif';
 
         if (!quotedMsg?.download || (!isQuotedImage && !isQuotedSticker && !isQuotedVideo)) {
@@ -1156,6 +1164,30 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
         const { crop, sound, packName: parsedPack } = parseStickerArgs(q);
         const packName = parsedPack || pushname || "Sticker";
         const author = `${getBotName() || "ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ❤️"}`;
+
+        // Replied sound sticker: resend WITH its audio (it used to
+        // come back silent because the audio field was dropped at
+        // decode). --nosound still forces a silent sticker below.
+        const soundSticker = isQuotedSticker ? extractSoundSticker(quotedMsg) || extractSoundSticker(m.quoted) : null;
+        if (sound && soundSticker?.audioMessage) {
+            try {
+                const audioBuffer = await downloadEmbeddedMedia(soundSticker.audioMessage, 'audio');
+                if (audioBuffer?.length) {
+                    const stickerBuffer = isAnimatedWebp(buffer)
+                        ? repackStickerExif(buffer, packName, author)
+                        : buffer;
+                    await sendSoundSticker(conn, from, {
+                        sticker: stickerBuffer,
+                        audio: audioBuffer,
+                        seconds: Number(soundSticker.audioMessage.seconds) || 6,
+                        quoted: mek,
+                    });
+                    return;
+                }
+            } catch (e) {
+                console.log("Sound sticker resend fallback to silent:", e?.message || e);
+            }
+        }
 
         let stickerBuffer;
         if (isQuotedVideo && !isQuotedSticker) {
@@ -1540,7 +1572,7 @@ cmd({
         const type = quotedMsg?.type || quotedMsg?.mtype ||
             getContentType(quotedMsg?.message || quotedMsg) || "";
         const mime = String(quotedMsg?.msg?.mimetype || quotedMsg?.mimetype || "").toLowerCase();
-        const isSticker = type === 'stickerMessage' || mime === 'image/webp';
+        const isSticker = type === 'stickerMessage' || type === 'audioStickerMessage' || mime === 'image/webp';
         const isAudio = type === 'audioMessage' || mime.startsWith('audio/');
 
         if (!quotedMsg?.download || (!isSticker && !isAudio)) {
@@ -1551,8 +1583,15 @@ cmd({
         if (!buffer?.length) return reply("❌ Failed to download the media.");
 
         if (isSticker) {
+            // Sound sticker: mux its audio into the MP4 instead of
+            // silently dropping it.
+            let audioBuffer = null;
+            const soundSticker = extractSoundSticker(quotedMsg) || extractSoundSticker(m.quoted);
+            if (soundSticker?.audioMessage) {
+                try { audioBuffer = await downloadEmbeddedMedia(soundSticker.audioMessage, 'audio'); } catch (_) {}
+            }
             // V6 behavior: animated sticker -> MP4 video, static -> image.
-            const result = await stickerToVideoOrImage(buffer, { ffmpegBin });
+            const result = await stickerToVideoOrImage(buffer, { ffmpegBin, audioBuffer });
             if (result.kind === 'video') {
                 await conn.sendMessage(from, {
                     video: result.buffer,

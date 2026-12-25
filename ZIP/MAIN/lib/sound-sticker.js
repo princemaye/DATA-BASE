@@ -19,6 +19,20 @@
 // the fields natively (or a sendAudioSticker/sendSoundSticker method),
 // those are used instead and the patch is skipped.
 //
+// Two more pieces real sound stickers carry (verified Dec 2026
+// against wa-sound-sticker / toxic-baileys wire captures):
+//   * WebP EXIF (0x5741) JSON includes "sound-sha256": base64
+//     SHA-256 of the unencrypted Ogg/Opus. Without it clients show
+//     a silent sticker even when the proto is correct.
+//   * contextInfo.mediaDomainInfo (ContextInfo field 74:
+//     {1:1, 2:mediaKey}) on both media, plus ContextInfo field 82
+//     marker 13001 on the sticker side flagging an audio sticker.
+// The decode patch MUST be installed before the socket connects
+// (index.js / lib/msg.js call ensurePatched at load): patching
+// only on send meant incoming field 134 / StickerMessage field 26
+// were dropped at decode, so a replied audio sticker looked
+// identical to a silent one (same url/sha, no audio field).
+//
 // Recipients tap the sticker (speaker icon) to play the sound.
 // Rollout caveat: Meta is enabling sound-sticker consumption
 // gradually; older WhatsApp versions may show a silent sticker or an
@@ -29,7 +43,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { findFfmpeg } = require('./sticker-convert');
+const { findFfmpeg, readStickerExif, repackStickerExif } = require('./sticker-convert');
 
 const AUDIO_MAX_BYTES = 950 * 1024;
 const STICKER_MAX_BYTES = 950 * 1024;
@@ -207,6 +221,77 @@ function patchProto(p) {
         };
     }
 
+    // ContextInfo: mediaDomainInfo (74) + audio-sticker marker (82).
+    // keithbaileys ContextInfo may already know 74; only append what
+    // its encode would drop, and never double-encode.
+    const CI = p.ContextInfo;
+    if (CI && typeof CI.encode === 'function' && !CI.__princeSoundStickerPatched) {
+        const ciFields = CI.fields || {};
+        const prevCiEncode = CI.encode;
+        CI.encode = function (message, writer) {
+            const mdi = message && message.mediaDomainInfo;
+            const marker = message && message.__audioStickerMarker;
+            const stripMdi = mdi && !ciFields.mediaDomainInfo;
+            if (message) {
+                if (stripMdi) delete message.mediaDomainInfo;
+                if (marker != null) delete message.__audioStickerMarker;
+            }
+            const w = prevCiEncode.call(this, message, writer);
+            if (message) {
+                if (stripMdi) {
+                    message.mediaDomainInfo = mdi;
+                    const sub = w.uint32(594).fork(); // field 74, wire 2
+                    sub.uint32(8).uint32(mdi.domain != null ? mdi.domain : 1);
+                    if (mdi.mediaKey) sub.uint32(18).bytes(toBuffer(mdi.mediaKey));
+                    sub.ldelim();
+                }
+                if (marker != null) {
+                    message.__audioStickerMarker = marker;
+                    // field 82, wire 2, body = varint(13001) as captured
+                    w.uint32(658).bytes(encodeVarint(marker));
+                }
+            }
+            return w;
+        };
+        for (const fn of ['fromObject', 'create']) {
+            if (typeof CI[fn] === 'function') {
+                const prev = CI[fn];
+                CI[fn] = function (object) {
+                    const msg = prev.call(this, object);
+                    if (object) {
+                        if (object.mediaDomainInfo && !msg.mediaDomainInfo) msg.mediaDomainInfo = object.mediaDomainInfo;
+                        if (object.__audioStickerMarker != null) msg.__audioStickerMarker = object.__audioStickerMarker;
+                    }
+                    return msg;
+                };
+            }
+        }
+        if (typeof CI.decode === 'function') {
+            const prevCiDecode = CI.decode;
+            CI.decode = function (reader, length) {
+                const bytes = peekDecodeBytes(reader, length);
+                const msg = prevCiDecode.call(this, reader, length);
+                if (bytes) {
+                    try {
+                        for (const f of scanFields(bytes)) {
+                            if (f.field === 74 && f.wire === 2 && !msg.mediaDomainInfo) {
+                                const inner = scanFields(f.bytes);
+                                msg.mediaDomainInfo = {
+                                    domain: Number(inner.find((x) => x.field === 1)?.varint ?? 1),
+                                    mediaKey: inner.find((x) => x.field === 2)?.bytes,
+                                };
+                            } else if (f.field === 82 && f.wire === 2) {
+                                try { msg.__audioStickerMarker = Number(readVarint(f.bytes, 0).value); } catch (_) {}
+                            }
+                        }
+                    } catch (_) {}
+                }
+                return msg;
+            };
+        }
+        CI.__princeSoundStickerPatched = true;
+    }
+
     // Message: audioStickerMessage (134, FutureProofMessage{ message }).
     if (typeof M.encode === 'function') {
         const prevEncode = M.encode;
@@ -380,6 +465,59 @@ async function extractStickerAudio(buffer, { ffmpegBin = findFfmpeg(), seconds =
 }
 
 // ── Message building / sending ───────────────────────────────────
+function toBuffer(value) {
+    if (!value) return value;
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (typeof value === 'string') return Buffer.from(value, 'base64');
+    if (value.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+    return value;
+}
+
+function encodeVarint(n) {
+    let v = BigInt(n);
+    const bytes = [];
+    do { let b = Number(v & 0x7fn); v >>= 7n; if (v) b |= 0x80; bytes.push(b); } while (v);
+    return Buffer.from(bytes);
+}
+
+// Stamp the WebP EXIF with the sound hash clients check before
+// showing the speaker. Preserves existing pack/author.
+function addSoundStickerExif(sticker, audio) {
+    const existing = readStickerExif(sticker) || {};
+    return repackStickerExif(
+        sticker,
+        existing['sticker-pack-name'] || 'Sticker',
+        existing['sticker-pack-publisher'] || 'Bot',
+        {
+            ...(existing['sticker-pack-id'] ? { 'sticker-pack-id': existing['sticker-pack-id'] } : {}),
+            emojis: ['🔊'],
+            'sound-sha256': crypto.createHash('sha256').update(audio).digest('base64'),
+        },
+    );
+}
+
+// Pull { stickerMessage, audioMessage } out of any shape a sound
+// sticker arrives in: wrapped message, unwrapped stickerMessage
+// with embedded audio, or the parsed quoted object from lib/msg.js.
+function extractSoundSticker(input) {
+    if (!input || typeof input !== 'object') return null;
+    const candidates = [
+        input.audioStickerMessage?.message?.stickerMessage,
+        input.message?.audioStickerMessage?.message?.stickerMessage,
+        input.stickerMessage,
+        input.message?.stickerMessage,
+        input.msg?.audioMessage ? input.msg : null,
+        input.quoted?.msg?.audioMessage ? input.quoted.msg : null,
+    ];
+    for (const stickerMessage of candidates) {
+        if (stickerMessage?.audioMessage) {
+            return { stickerMessage, audioMessage: stickerMessage.audioMessage };
+        }
+    }
+    return null;
+}
+
 function buildSoundStickerContent(stickerMessage, audioMessage) {
     return {
         audioStickerMessage: {
@@ -436,6 +574,9 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
         throw new Error('waUploadToServer/relayMessage unavailable on this connection');
     }
     ensurePatched(b);
+    // EXIF sound-sha256 must match the exact audio bytes uploaded.
+    try { sticker = addSoundStickerExif(sticker, audio); } catch (_) {}
+    if (sticker.length > STICKER_MAX_BYTES) throw new Error('sticker too large for sound sticker');
 
     const me = userJid || conn.user?.id;
     const { audioMessage } = await b.prepareWAMessageMedia(
@@ -452,6 +593,12 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
     audioMessage.mimetype = 'audio/ogg; codecs=opus';
     audioMessage.ptt = false;
     if (waveform && !audioMessage.waveform) audioMessage.waveform = waveform;
+    if (audioMessage.mediaKey) {
+        audioMessage.contextInfo = {
+            ...(audioMessage.contextInfo || {}),
+            mediaDomainInfo: { domain: 1, mediaKey: toBuffer(audioMessage.mediaKey) },
+        };
+    }
 
     const { stickerMessage } = await b.prepareWAMessageMedia(
         { sticker, isAnimated: true, width: 512, height: 512, mimetype: 'image/webp' },
@@ -461,8 +608,16 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
     stickerMessage.width = 512;
     stickerMessage.height = 512;
     stickerMessage.mimetype = 'image/webp';
+    if (!stickerMessage.stickerSentTs) stickerMessage.stickerSentTs = Date.now();
     const contextInfo = quotedContextInfo(quoted, me);
-    if (contextInfo) stickerMessage.contextInfo = contextInfo;
+    stickerMessage.contextInfo = {
+        ...(stickerMessage.contextInfo || {}),
+        ...(contextInfo || {}),
+        ...(stickerMessage.mediaKey
+            ? { mediaDomainInfo: { domain: 1, mediaKey: toBuffer(stickerMessage.mediaKey) } }
+            : {}),
+        __audioStickerMarker: 13001,
+    };
 
     const content = buildSoundStickerContent(stickerMessage, audioMessage);
     const msg = b.generateWAMessageFromContent(jid, content, { userJid: me });
@@ -496,6 +651,10 @@ module.exports = {
     scanFields,
     extractStickerAudio,
     buildSoundStickerContent,
+    addSoundStickerExif,
+    extractSoundSticker,
+    encodeVarint,
+    toBuffer,
     quotedContextInfo,
     sendSoundSticker,
     parseStickerArgs,

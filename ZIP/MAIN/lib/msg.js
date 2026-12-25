@@ -5,8 +5,21 @@ const {
     getContentType
 } = require('prince-baileys')
 const fs = require('fs')
+// Install sound-sticker proto fields BEFORE any message is decoded:
+// patching only on send dropped incoming field 134 /
+// StickerMessage.audioMessage (field 26), so replied audio
+// stickers looked identical to silent ones.
+try { require('./sound-sticker').ensurePatched({ proto }) } catch (_) {}
 
 const isViewOnceType = (type) => type === 'viewOnceMessage' || type === 'viewOnceMessageV2' || type === 'viewOnceMessageV2Extension'
+const isSoundStickerType = (type) => type === 'audioStickerMessage' || type === 'soundStickerMessage'
+// Unwrap a sound sticker to its inner stickerMessage (audio stays
+// embedded as msg.audioMessage), whichever wrapper shape arrived.
+const unwrapSoundSticker = (message) => {
+    if (!message || typeof message !== 'object') return null
+    const inner = message.audioStickerMessage?.message || message.soundStickerMessage?.message
+    return inner?.stickerMessage || null
+}
 
 const downloadMediaMessage = async (m, filename) => {
     if (isViewOnceType(m.type)) {
@@ -97,7 +110,15 @@ const sms = (conn, m) => {
     }
     if (m.message) {
         m.type = getContentType(m.message)
-        m.msg = isViewOnceType(m.type) ? m.message[m.type].message[getContentType(m.message[m.type].message)] : m.message[m.type]
+        const soundSticker = unwrapSoundSticker(m.message)
+        if (soundSticker || isSoundStickerType(m.type)) {
+            m.isSoundSticker = true
+            m.type = 'stickerMessage'
+            m.msg = soundSticker || m.message.stickerMessage
+        } else {
+            m.msg = isViewOnceType(m.type) ? m.message[m.type].message[getContentType(m.message[m.type].message)] : m.message[m.type]
+        }
+        if (m.msg?.audioMessage) m.isSoundSticker = true
         if (m.msg) {
             if (isViewOnceType(m.type)) {
                 m.msg.type = getContentType(m.message[m.type].message)
@@ -111,10 +132,17 @@ const sms = (conn, m) => {
             m.quoted = m.msg.contextInfo != undefined ? m.msg.contextInfo.quotedMessage : null
             if (m.quoted) {
                 m.quoted.type = getContentType(m.quoted)
+                const quotedSound = unwrapSoundSticker(m.quoted)
+                if (quotedSound || isSoundStickerType(m.quoted.type)) {
+                    m.quoted.isSoundSticker = true
+                    m.quoted.type = 'stickerMessage'
+                    m.quoted.stickerMessage = quotedSound || m.quoted.stickerMessage
+                }
                 m.quoted.id = m.msg.contextInfo.stanzaId
                 m.quoted.sender = m.msg.contextInfo.participant
                 m.quoted.fromMe = m.quoted.sender.split('@')[0].includes(conn.user.id.split(':')[0])
                 m.quoted.msg = isViewOnceType(m.quoted.type) ? m.quoted[m.quoted.type].message[getContentType(m.quoted[m.quoted.type].message)] : m.quoted[m.quoted.type]
+                if (m.quoted.msg?.audioMessage) m.quoted.isSoundSticker = true
                 if (isViewOnceType(m.quoted.type)) {
                     m.quoted.msg.type = getContentType(m.quoted[m.quoted.type].message)
                 }

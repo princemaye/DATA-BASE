@@ -52,7 +52,31 @@ function isAnimatedWebp(buffer) {
 
 // Append/replace the WhatsApp sticker EXIF chunk (pack name + publisher)
 // without touching image data, so animated stickers keep their frames.
-function repackStickerExif(buffer, packName, authorName) {
+// Read the WhatsApp EXIF JSON (tag 0x5741) from a sticker WebP, or null.
+function readStickerExif(buffer) {
+    try {
+        if (!Buffer.isBuffer(buffer) || buffer.length < 12 ||
+            buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+            buffer.toString('ascii', 8, 12) !== 'WEBP') return null;
+        let offset = 12;
+        while (offset + 8 <= buffer.length) {
+            const fourcc = buffer.toString('ascii', offset, offset + 4);
+            const size = buffer.readUInt32LE(offset + 4);
+            const total = 8 + size + (size % 2);
+            if (offset + total > buffer.length) return null;
+            if (fourcc === 'EXIF') {
+                const payload = buffer.subarray(offset + 8, offset + 8 + size);
+                const start = payload.indexOf(0x7b); // '{'
+                if (start < 0) return null;
+                return JSON.parse(payload.subarray(start).toString('utf8').replace(/\0+$/, ''));
+            }
+            offset += total;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function repackStickerExif(buffer, packName, authorName, extra = {}) {
     if (!Buffer.isBuffer(buffer) || buffer.length < 12 ||
         buffer.toString('ascii', 0, 4) !== 'RIFF' ||
         buffer.toString('ascii', 8, 12) !== 'WEBP') {
@@ -63,6 +87,7 @@ function repackStickerExif(buffer, packName, authorName) {
         'sticker-pack-name': packName || 'Sticker',
         'sticker-pack-publisher': authorName || 'Bot',
         emojis: ['🤩', '🎉'],
+        ...extra,
     }));
     const exifHeader = Buffer.from([
         0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
@@ -164,13 +189,15 @@ async function videoToAnimatedSticker(buffer, { pack, author, crop = true, ffmpe
 
 // Replied sticker -> video (animated) or image (static), V6 .tovideo
 // behavior. ffmpeg decodes animated WebP directly, no frame extraction.
-async function stickerToVideoOrImage(buffer, { ffmpegBin = findFfmpeg() } = {}) {
+async function stickerToVideoOrImage(buffer, { ffmpegBin = findFfmpeg(), audioBuffer = null } = {}) {
     if (!buffer?.length) throw new Error('Empty media buffer');
     const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const tmpIn = path.join(os.tmpdir(), `tov_stk_${id}.webp`);
     fs.writeFileSync(tmpIn, buffer);
+    const tmpAudio = audioBuffer?.length ? path.join(os.tmpdir(), `tov_aud_${id}.ogg`) : null;
+    if (tmpAudio) fs.writeFileSync(tmpAudio, audioBuffer);
     try {
-        if (!isAnimatedWebp(buffer)) {
+        if (!isAnimatedWebp(buffer) && !tmpAudio) {
             const tmpOut = path.join(os.tmpdir(), `tov_stk_${id}.png`);
             try {
                 await runFfmpeg(ffmpegBin, ['-y', '-i', tmpIn, '-frames:v', '1', tmpOut]);
@@ -181,11 +208,17 @@ async function stickerToVideoOrImage(buffer, { ffmpegBin = findFfmpeg() } = {}) 
         }
         const tmpOut = path.join(os.tmpdir(), `tov_stk_${id}.mp4`);
         try {
+            const animated = isAnimatedWebp(buffer);
             await runFfmpeg(ffmpegBin, [
-                '-y', '-ignore_loop', '1', '-i', tmpIn,
+                '-y',
+                ...(animated ? ['-ignore_loop', '1'] : ['-loop', '1']),
+                '-i', tmpIn,
+                ...(tmpAudio ? ['-i', tmpAudio] : []),
                 '-t', '10',
                 '-vf', 'fps=15,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-                '-an',
+                ...(tmpAudio
+                    ? ['-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '96k', '-shortest']
+                    : ['-an']),
                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
                 '-pix_fmt', 'yuv420p',
                 '-movflags', '+faststart',
@@ -197,6 +230,7 @@ async function stickerToVideoOrImage(buffer, { ffmpegBin = findFfmpeg() } = {}) 
         }
     } finally {
         try { fs.unlinkSync(tmpIn); } catch (_) {}
+        if (tmpAudio) { try { fs.unlinkSync(tmpAudio); } catch (_) {} }
     }
 }
 
@@ -204,6 +238,7 @@ module.exports = {
     findFfmpeg,
     isAnimatedWebp,
     repackStickerExif,
+    readStickerExif,
     videoToAnimatedSticker,
     stickerToVideoOrImage,
     STICKER_MAX_BYTES,

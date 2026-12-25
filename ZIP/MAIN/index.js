@@ -24,6 +24,10 @@ const {
     makeInMemoryStore
     } = require('prince-baileys');
 
+// Sound-sticker proto patch must exist before the socket decodes
+// any message, or incoming audio stickers lose their audio field.
+try { require('./lib/sound-sticker').ensurePatched({ proto }); } catch (_) {}
+
 
 const fs = require('fs');
 const P = require('pino');
