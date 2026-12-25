@@ -351,25 +351,37 @@ cmd({
     pattern: "aivideo",
     alias: ["videogen", "texttovideo"],
     react: "🎬",
-    desc: "Generate an AI video from a prompt (or reply to an image to animate it)",
+    desc: "Generate an AI video from a prompt, 30s by default (or reply to an image to animate it)",
     category: "ai",
-    use: "aivideo <prompt>",
+    use: "aivideo [seconds] <prompt>  e.g. aivideo 60 a red car at sunset",
     filename: __filename
 }, async (conn, mek, m, { from, q, quoted, reply }) => {
     try {
-        if (!q) return reply("🎬 Describe your video.\nExample: .aivideo a red car driving at sunset\nReply to an image to animate it.");
+        if (!q) return reply("🎬 Describe your video.\nExample: .aivideo a red car driving at sunset\nLonger: .aivideo 60 a red car driving at sunset (30s by default, up to 120s)\nReply to an image to animate it.");
+        // Optional duration: leading number ("aivideo 60 prompt"),
+        // trailing "| 60", or "60s" anywhere. Default 30 seconds.
+        let duration = 30;
+        let prompt = q.trim();
+        const pipe = prompt.match(/\|\s*(\d{1,3})\s*s?\s*$/i);
+        const lead = prompt.match(/^(\d{1,3})\s*s?\s+(.+)$/is);
+        const inline = prompt.match(/\b(\d{1,3})\s*(?:s|sec|secs|seconds)\b/i);
+        if (pipe) { duration = parseInt(pipe[1], 10); prompt = prompt.slice(0, pipe.index).trim(); }
+        else if (lead && parseInt(lead[1], 10) >= 2) { duration = parseInt(lead[1], 10); prompt = lead[2].trim(); }
+        else if (inline) { duration = parseInt(inline[1], 10); prompt = prompt.replace(inline[0], " ").replace(/\s+/g, " ").trim(); }
+        duration = Math.min(120, Math.max(2, duration || 30));
+        if (!prompt) return reply("🎬 Describe your video.\nExample: .aivideo 60 a red car driving at sunset");
         const imageUrl = await mediaInputUrl("", quoted, m, "image");
-        await reply("🎬 Generating your video... takes a few minutes, please wait.");
+        await reply(`🎬 Generating your ${duration}s video... takes a few minutes, please wait.`);
         await m.react("⏳");
         const result = imageUrl
-            ? await princeApi("/ai/video/image-to-video", { url: imageUrl, prompt: q }, GEN_TIMEOUT)
-            : await princeApi("/ai/video/text-to-video", { prompt: q, duration: 4 }, GEN_TIMEOUT);
+            ? await princeApi("/ai/video/image-to-video", { url: imageUrl, prompt, duration }, GEN_TIMEOUT)
+            : await princeApi("/ai/video/text-to-video", { prompt, duration }, GEN_TIMEOUT);
         const videoUrl = result?.video_url || result?.url;
         if (!videoUrl) throw new Error("API returned no video");
         await m.react("✅");
         return conn.sendMessage(from, {
             video: { url: videoUrl },
-            caption: `🎬 *${q.slice(0, 100)}*\n> ${config.FOOTER}`,
+            caption: `🎬 *${prompt.slice(0, 100)}* (${Math.round(result?.duration || duration)}s)\n> ${config.FOOTER}`,
         }, { quoted: mek });
     } catch (e) {
         console.error("aivideo error:", e.message);
