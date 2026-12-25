@@ -963,7 +963,7 @@ cmd({
 
         const response = await axios.get("https://api.princetechn.com/api/tools/image/enhance", {
             params: {
-                apikey: "prince",
+                apikey: PRINCE_API_KEY,
                 scale: effectiveScale,
                 url: imageUrl
             },
