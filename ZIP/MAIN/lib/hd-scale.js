@@ -26,4 +26,11 @@ const HD_SCALE_USAGE =
     "• Reply to an image: hd 4  (4x)\n" +
     "• Bare hd = 2x by default";
 
-module.exports = { parseHdScale, HD_SCALE_USAGE };
+const HD_VIDEO_SCALE_USAGE =
+    "🎬 Scale must be 2 or 4.\n" +
+    "• Reply to a video: hdvideo 2  (2x)\n" +
+    "• Reply to a video: hdvideo 4  (4x)\n" +
+    "• Bare hdvideo = 2x by default\n" +
+    "• Max 30 MB, 60 seconds, 1280x720";
+
+module.exports = { parseHdScale, HD_SCALE_USAGE, HD_VIDEO_SCALE_USAGE };

@@ -12,7 +12,7 @@ const { spawn, execSync } = require('child_process');
 const os = require('os');
 const path = require('path');
 const { PRINCE_API_KEY } = require('../lib/prince-api');
-const { parseHdScale, HD_SCALE_USAGE } = require('../lib/hd-scale');
+const { parseHdScale, HD_SCALE_USAGE, HD_VIDEO_SCALE_USAGE } = require('../lib/hd-scale');
 const emojiMixerModule = require('emoji-mixer');
 const getEmojiMixUrl = emojiMixerModule.default || emojiMixerModule;
 
@@ -991,6 +991,101 @@ cmd({
         if (tempPath) {
             try { await fs.promises.unlink(tempPath); } catch (_) {}
         }
+    }
+});
+
+cmd({
+    pattern: "hdvideo",
+    react: "🎬",
+    alias: ["videoenhance", "enhancevideo", "upscalevideo", "videohd"],
+    desc: "Enhance and upscale a video 2x or 4x using PrinceTech AI.",
+    category: "convert",
+    use: "hdvideo 2 | hdvideo 4 (reply to a video; bare hdvideo = 2x)",
+    filename: __filename
+}, async (conn, mek, m, { from, q, quoted, reply }) => {
+    try {
+        const args = String(q || "").trim().split(/\s+/).filter(Boolean);
+        // Precise scale only: hdvideo 2 = 2x, hdvideo 4 = 4x, bare = 2x.
+        const parsedScale = parseHdScale(q);
+        if (!parsedScale.ok) {
+            return reply("❌ " + HD_VIDEO_SCALE_USAGE, "⚠️");
+        }
+        const effectiveScale = String(parsedScale.scale);
+        let videoUrl = args.find((arg) => /^https?:\/\//i.test(arg));
+
+        if (!videoUrl) {
+            const quotedVideo = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : quoted);
+            const quotedType = quotedVideo?.type || quotedVideo?.mtype || "";
+            const quotedMime = quotedVideo?.mimetype || quotedVideo?.msg?.mimetype || "";
+            const isVideo = quotedType.includes("video") || quotedMime.startsWith("video/");
+            if (!quotedVideo?.download || !isVideo) {
+                return reply(
+                    "📌 Reply to a video, or provide a direct video URL.\n\n" + HD_VIDEO_SCALE_USAGE,
+                    "⚠️"
+                );
+            }
+            const seconds = Number(quotedVideo.msg?.seconds || quotedVideo.seconds || 0);
+            const declaredSize = Number(quotedVideo.msg?.fileLength || quotedVideo.fileLength || 0);
+            if (seconds > 60) return reply(`❌ Video too long (${seconds}s). Max is 60 seconds.`, "⚠️");
+            if (declaredSize > 30 * 1024 * 1024) {
+                return reply(`❌ Video too large (${(declaredSize / 1048576).toFixed(1)} MB). Max is 30 MB.`, "⚠️");
+            }
+
+            await m.react("⏳");
+            const buffer = await quotedVideo.download();
+            if (!buffer?.length) throw new Error("Could not download the quoted video");
+            if (buffer.length > 30 * 1024 * 1024) {
+                return reply("❌ Video too large. Max is 30 MB.", "⚠️");
+            }
+            const detected = await fileType.fromBuffer(buffer).catch(() => null);
+            const ext = detected?.ext || "mp4";
+            const mimetype = detected?.mime || quotedMime || "video/mp4";
+            const filename = `prince-hdvideo-${Date.now()}.${ext}`;
+            try {
+                videoUrl = await uploadToPone(buffer, filename, mimetype);
+            } catch (poneError) {
+                console.warn("Pone.rs upload failed; using Catbox fallback:", poneError.message);
+                videoUrl = await uploadToCatbox(buffer, filename);
+            }
+        } else {
+            await m.react("⏳");
+        }
+
+        if (!videoUrl || !/^https?:\/\//i.test(videoUrl)) {
+            throw new Error("Could not upload the video");
+        }
+
+        const response = await axios.get("https://api.princetechn.com/api/tools/video/enhance", {
+            params: {
+                apikey: PRINCE_API_KEY,
+                scale: effectiveScale,
+                url: videoUrl
+            },
+            timeout: 900000
+        });
+
+        const data = response.data;
+        const outputUrl = data?.result?.video_url;
+        if (!data?.success || !outputUrl || !/^https?:\/\//i.test(outputUrl)) {
+            throw new Error(data?.error || data?.message || "The video enhance API returned no video URL");
+        }
+
+        const captionLines = [
+            "✅ HD video enhanced successfully",
+            `🔍 Scale: ${effectiveScale}x`,
+            `📐 Output: ${data.result.width || "?"}×${data.result.height || "?"}`
+        ];
+        if (data.result.duration) captionLines.push(`⏱️ Duration: ${data.result.duration}s`);
+        if (config.FOOTER) captionLines.push("", `> ${config.FOOTER}`);
+        await conn.sendMessage(from, {
+            video: { url: outputUrl },
+            caption: captionLines.join("\n")
+        }, { quoted: mek });
+        await m.react("✅");
+    } catch (error) {
+        console.error("hdvideo command error:", error.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed to enhance video: ${error.response?.data?.error || error.response?.data?.message || error.message}`);
     }
 });
 
