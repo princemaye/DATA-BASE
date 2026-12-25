@@ -249,7 +249,7 @@ function assistantSystemPrompt({ botName, commands, context, userText }) {
         'Never claim a command worked until the tool result says it ran.',
         'Never execute shell commands, JavaScript, database queries, or arbitrary code.',
         context?.isGroup ? 'To list every group member, use participants or one of its member-list aliases; ginfo only reports group metadata and counts.' : '',
-        context?.quotedSummary?.toLowerCase().includes('image') ? 'For a quoted image enhancement or upscale request, run hd with empty args (or only a scale number 1-4). The quoted image is already supplied to the command; do not use photoedit unless the user asks for a generative edit.' : '',
+        context?.quotedSummary?.toLowerCase().includes('image') ? 'For a quoted image enhancement or upscale request, run hd with empty args for 2x, or only scale 2 or 4 (hd 2 = 2x, hd 4 = 4x). The quoted image is already supplied to the command; do not use photoedit unless the user asks for a generative edit.' : '',
         context?.isDev ? 'Developer-only discovery: listcmds and getcmd are registered developer commands. The legacy ] prefix is a separate direct developer path and is not an assistant tool; never execute code supplied in natural language.' : '',
         'You can chain several commands in one request when the user asks for multiple actions; run them in a sensible order and report each result.',
         'Tool results include any replies the command already sent to the chat. Do not repeat those replies verbatim; briefly confirm, summarize, or explain a failure.',

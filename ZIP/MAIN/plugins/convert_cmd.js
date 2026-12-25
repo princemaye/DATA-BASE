@@ -12,6 +12,7 @@ const { spawn, execSync } = require('child_process');
 const os = require('os');
 const path = require('path');
 const { PRINCE_API_KEY } = require('../lib/prince-api');
+const { parseHdScale, HD_SCALE_USAGE } = require('../lib/hd-scale');
 const emojiMixerModule = require('emoji-mixer');
 const getEmojiMixUrl = emojiMixerModule.default || emojiMixerModule;
 
@@ -907,19 +908,25 @@ cmd({
     pattern: "hd",
     react: "🖼️",
     alias: ["upscale", "enhance", "imgup", "hdimage", "superres"],
-    desc: "Enhance and upscale an image using PrinceTech AI.",
+    desc: "Enhance and upscale an image 2x or 4x using PrinceTech AI.",
     category: "convert",
-    use: "hd [image_url] [scale] (or reply to an image)",
+    use: "hd 2 | hd 4 (reply to an image; bare hd = 2x)",
     filename: __filename
 }, async (conn, mek, m, { from, q, quoted, reply }) => {
     let tempPath;
     try {
         const args = String(q || "").trim().split(/\s+/).filter(Boolean);
+        // Precise scale only: hd 2 = 2x, hd 4 = 4x, bare hd = 2x.
+        // Invalid scale (1, 3, 5...) errors instead of silently remapping.
+        const parsedScale = parseHdScale(q);
+        if (!parsedScale.ok) {
+            return reply("❌ " + HD_SCALE_USAGE, "⚠️");
+        }
+        const effectiveScale = String(parsedScale.scale);
         // The assistant may pass words like "enhance this image" as args.
         // Only a real URL counts as an image URL; anything else means
-        // "use the quoted image". Scale is any standalone 1-4 argument.
+        // "use the quoted image".
         let imageUrl = args.find((arg) => /^https?:\/\//i.test(arg));
-        const scale = args.find((arg) => /^[1-4]$/.test(arg)) || "2";
 
         // When no URL is supplied, accept an image quoted with .hd/.upscale.
         const quotedImage = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : quoted);
@@ -929,7 +936,7 @@ cmd({
             const isImage = quotedType.includes("image") || quotedMime.startsWith("image/");
 
             if (!isImage) {
-                return reply("📌 Reply to an image with .hd or .upscale.", "⚠️");
+                return reply("📌 Reply to an image with hd 2 or hd 4.", "⚠️");
             }
 
             const buffer = await quotedImage.download();
@@ -947,17 +954,12 @@ cmd({
 
         if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
             return reply(
-                "📌 Reply to an image or provide a direct image URL.\n\n" +
-                "Example:\n.upscale https://picsum.photos/200\n" +
-                ".hd https://picsum.photos/200 2",
+                "📌 Reply to an image, or provide a direct image URL.\n\n" +
+                HD_SCALE_USAGE + "\n" +
+                "• With link: hd https://picsum.photos/200 4",
                 "⚠️"
             );
         }
-
-        if (!/^[1-4]$/.test(scale)) {
-            return reply("❌ Scale must be 2 or 4.", "⚠️");
-        }
-        const effectiveScale = Number(scale) >= 3 ? "4" : "2";
 
         await m.react("⏳");
 
