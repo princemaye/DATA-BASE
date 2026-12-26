@@ -99,27 +99,62 @@ async function princeFootball(path, params = {}) {
 function isLiveMatch(mt) {
     return mt.live === true || mt.minute != null || /live|half|1st|2nd/i.test(String(mt.status || ""));
 }
+const SHORT_TEAM = {
+    "Brighton & Hove Albion": "Brighton",
+    "Tottenham Hotspur": "Tottenham",
+    "AFC Bournemouth": "Bournemouth",
+    "Manchester United": "Man United",
+    "Manchester City": "Man City",
+    "Newcastle United": "Newcastle",
+    "West Ham United": "West Ham",
+    "Wolverhampton Wanderers": "Wolves",
+    "Nottingham Forest": "Nottm Forest",
+    "Sheffield United": "Sheffield Utd",
+    "Leeds United": "Leeds",
+    "Leicester City": "Leicester",
+    "Aston Villa": "Aston Villa",
+};
+function shortTeam(name) {
+    const n = String(name || "").trim();
+    return SHORT_TEAM[n] || n.replace(/\s+(FC|CF|AFC)$/i, "");
+}
+function frame(title, lines) {
+    const body = lines.map(l => l ? `│ ${l}` : "│").join("\n");
+    return `╭─ *${title}*\n${body}\n╰─\n> ${config.FOOTER}`;
+}
 function formatLivescore(result, league) {
     const matches = [...(result?.matches || [])].sort((a, b) =>
         (isLiveMatch(b) - isLiveMatch(a)) || String(a.kickoff || a.time || "").localeCompare(String(b.kickoff || b.time || "")));
     const shown = matches.slice(0, 15);
-    let text = `⚽ *${league ? league.toUpperCase() : "FOOTBALL"}* · ${result?.date || ""}${result?.live ? ` · 🔴 ${result.live} live` : ""}`;
+    const liveCount = matches.filter(isLiveMatch).length;
+    const upcoming = matches.filter(mt => !isLiveMatch(mt) && !/finished|full/i.test(String(mt.status || ""))).length;
+    const lines = [];
+    let firstUpcoming = true;
     for (const mt of shown) {
-        const home = mt.homeTeam || mt.home, away = mt.awayTeam || mt.away;
+        const home = shortTeam(mt.homeTeam || mt.home), away = shortTeam(mt.awayTeam || mt.away);
         if (isLiveMatch(mt) || /finished|full/i.test(String(mt.status || ""))) {
             const clock = mt.clock || (mt.minute != null ? `${mt.minute}'` : "");
-            text += `\n${isLiveMatch(mt) ? "🔴" : "✅"} ${home} *${mt.homeScore ?? mt.home_score ?? 0}-${mt.awayScore ?? mt.away_score ?? 0}* ${away}${clock ? ` · ${clock}` : ""}${/half/i.test(mt.status || "") ? " · HT" : ""}`;
+            const ht = /half.?time|^HT$/i.test(String(mt.status || "").trim());
+            lines.push(`${home}  ${mt.homeScore ?? mt.home_score ?? 0} - ${mt.awayScore ?? mt.away_score ?? 0}  ${away}`);
+            if (isLiveMatch(mt)) lines.push(`[ ${ht ? "HT " : ""}${clock || "LIVE"} ]  LIVE`);
+            else lines.push(`[ FT ]`);
             const goals = (mt.events || []).filter(e => /goal/.test(e.type));
-            if (goals.length) text += `\n   ⚽ ${goals.map(g => `${g.player} ${g.minute || ""}`.trim()).join(", ")}`;
+            if (goals.length) lines.push(goals.map(g => `${g.player} ${g.minute || ""}`.trim()).join(" · "));
             const reds = (mt.events || []).filter(e => e.type === "red_card");
-            if (reds.length) text += `\n   🟥 ${reds.map(g => `${g.player} ${g.minute || ""}`.trim()).join(", ")}`;
+            if (reds.length) lines.push(`Red: ${reds.map(g => `${g.player} ${g.minute || ""}`.trim()).join(" · ")}`);
+            lines.push("");
         } else {
-            text += `\n🕐 ${mt.time || ""} ${home} vs ${away}`;
+            if (firstUpcoming && lines.length && lines[lines.length - 1] !== "") lines.push("");
+            firstUpcoming = false;
+            lines.push(`${mt.time || ""}  ${home} vs ${away}`.trim());
         }
-        if (!league && mt.league) text += `\n   _${mt.league}_`;
+        if (!league && mt.league && isLiveMatch(mt)) lines.splice(lines.length - 1, 0, mt.league);
     }
-    if (matches.length > shown.length) text += `\n_…and ${matches.length - shown.length} more. Try livescore epl_`;
-    return text + `\n\n> ${config.FOOTER}`;
+    while (lines.length && lines[lines.length - 1] === "") lines.pop();
+    if (matches.length > shown.length) lines.push("", `+${matches.length - shown.length} more · livescore epl`);
+    lines.push("", `${liveCount} live · ${upcoming} upcoming`);
+    const title = `${league ? league.toUpperCase() : "FOOTBALL"} · ${liveCount ? "LIVE" : "TODAY"}`;
+    return frame(title, lines);
 }
 function formatFixtures(result, hint) {
     const fixtures = (result?.fixtures || []).slice(0, 12);
@@ -140,18 +175,15 @@ function formatFixtures(result, hint) {
 // score, over/under 2.5 and BTTS. Optional league: surebet epl
 function formatSurebet(result, league) {
     const matches = (result?.matches || []).slice(0, 10);
-    let text = `🎲 *SURE BETS* · ${result?.date || ""}${league ? ` · ${league.toUpperCase()}` : ""}`;
-    for (const mt of matches) {
-        const time = mt.kickoff ? String(mt.kickoff).slice(11, 16) : "";
-        text += `\n\n⚽ *${mt.home} vs ${mt.away}*`;
-        if (mt.league) text += `\n🏆 ${mt.league}${time ? ` · ${time}` : ""}`;
-        text += `\n🎯 ${mt.sure_bet} · *${mt.sure_bet_probability}%*`;
-        text += `\n📊 1 ${mt.prob.home}% · X ${mt.prob.draw}% · 2 ${mt.prob.away}%`;
-        text += `\n🥅 Correct score: *${mt.correct_score}* · Avg goals ${mt.avg_goals}`;
-        text += `\n⚽ Over 2.5: ${mt.over_2_5}% · BTTS: ${mt.btts.yes}%`;
-    }
-    text += `\n\n_Statistical predictions only, not a guarantee. Bet responsibly._`;
-    return text + `\n\n> ${config.FOOTER}`;
+    const lines = [];
+    matches.forEach((mt, i) => {
+        if (i) lines.push("");
+        lines.push(`${shortTeam(mt.home)} vs ${shortTeam(mt.away)}`);
+        lines.push(`[${mt.sure_bet_probability}%] ${mt.sure_bet}`);
+        lines.push(`CS ${mt.correct_score} · O2.5 ${mt.over_2_5}% · BTTS ${mt.btts?.yes}%`);
+    });
+    lines.push("", "Predictions, not guarantee");
+    return frame(`SURE BETS · ${league ? league.toUpperCase() : "TODAY"}`, lines);
 }
 cmd(
     {
