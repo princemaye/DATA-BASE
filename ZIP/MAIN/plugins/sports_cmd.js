@@ -130,87 +130,51 @@ function formatFixtures(result, hint) {
 }
 
 // ============================= SUREBET =============================
+// Prince API sure bets: high-probability picks with 1X2 %, correct
+// score, over/under 2.5 and BTTS. Optional league: surebet epl
+function formatSurebet(result, league) {
+    const matches = (result?.matches || []).slice(0, 10);
+    let text = `🎲 *SURE BETS* · ${result?.date || ""}${league ? ` · ${league.toUpperCase()}` : ""}`;
+    for (const mt of matches) {
+        const time = mt.kickoff ? String(mt.kickoff).slice(11, 16) : "";
+        text += `\n\n⚽ *${mt.home} vs ${mt.away}*`;
+        if (mt.league) text += `\n🏆 ${mt.league}${time ? ` · ${time}` : ""}`;
+        text += `\n🎯 ${mt.sure_bet} · *${mt.sure_bet_probability}%*`;
+        text += `\n📊 1 ${mt.prob.home}% · X ${mt.prob.draw}% · 2 ${mt.prob.away}%`;
+        text += `\n🥅 Correct score: *${mt.correct_score}* · Avg goals ${mt.avg_goals}`;
+        text += `\n⚽ Over 2.5: ${mt.over_2_5}% · BTTS: ${mt.btts.yes}%`;
+    }
+    text += `\n\n_Statistical predictions only, not a guarantee. Bet responsibly._`;
+    return text + `\n\n> ${config.FOOTER}`;
+}
 cmd(
     {
         pattern: "surebet",
         react: "🎲",
-        alias: ["bettips", "odds", "predict", "bet", "sureodds"],
-        desc: "Get betting tips and odds predictions",
+        alias: ["bettips", "odds", "predict", "bet", "sureodds", "predictions"],
+        desc: "High-probability football predictions with correct score",
         category: "sports",
-        use: "surebet",
+        use: "surebet [epl]",
         filename: __filename,
     },
-    async (conn, mek, m, { from, reply }) => {
+    async (conn, mek, m, { from, q, reply }) => {
         try {
-            await conn.sendMessage(from, {
-                react: { text: "⏳", key: mek.key },
+            const league = normalizeLeague(q);
+            await m.react("⏳");
+            const result = await princeFootball("surebet", {
+                limit: 10,
+                ...(league ? { league } : {}),
             });
-
-            const data = await fetchJson(`${await getKeithApiBase()}/bet`);
-
-            if (!data?.status || !data?.result?.length) {
-                await conn.sendMessage(from, {
-                    react: { text: "❌", key: mek.key },
-                });
-                return reply(
-                    "❌ No betting tips available right now. Try again later.",
-                );
+            if (!result?.matches?.length) {
+                await m.react("❌");
+                return reply(`🎲 No sure bets${league ? ` for ${league.toUpperCase()}` : ""} today. Try: surebet`);
             }
-
-            let txt = `╭━━━━━━━━━━━╮\n`;
-            txt += `│ 🎲 ${toBold("BETTING TIPS")}\n`;
-            txt += `├━━━━━━━━━━━┤\n`;
-            txt += `│ 📊 ${toSmallCaps("Today's Picks")}\n`;
-            txt += `╰━━━━━━━━━━━╯\n\n`;
-
-            data.result.forEach((match, i) => {
-                txt += `┏━ ${toBold(`Match ${i + 1}`)} ━┓\n`;
-                txt += `┃ ⚽ ${toBold(match.match)}\n`;
-                txt += `┃ 🏆 ${match.league}\n`;
-                txt += `┃ 🕐 ${match.time}\n`;
-                txt += `┣━━━━━━━━━┫\n`;
-
-                if (match.predictions?.fulltime) {
-                    txt += `┃ 📈 ${toSmallCaps("FT Odds:")}\n`;
-                    txt += `┃ 🏠 ${match.predictions.fulltime.home}%\n`;
-                    txt += `┃ 🤝 ${match.predictions.fulltime.draw}%\n`;
-                    txt += `┃ ✈️ ${match.predictions.fulltime.away}%\n`;
-                }
-
-                if (match.predictions?.over_2_5) {
-                    txt += `┃ ⚽ ${toSmallCaps("O2.5:")} ✅${match.predictions.over_2_5.yes}%\n`;
-                }
-
-                if (match.predictions?.bothTeamToScore) {
-                    txt += `┃ 🎯 ${toSmallCaps("BTTS:")} ${match.predictions.bothTeamToScore.yes}%\n`;
-                }
-
-                if (typeof match.predictions?.value_bets !== "undefined") {
-                    txt += `┃ 💰 ${match.predictions.value_bets}\n`;
-                }
-
-                txt += `┗━━━━━━━━━┛\n\n`;
-            });
-
-            txt += `_⚠️ Bet responsibly. Past results don't guarantee future outcomes._\n\n${config.FOOTER}`;
-
-            await conn.sendMessage(
-                from,
-                {
-                    image: { url: SPORTS_IMAGE },
-                    caption: txt,
-                },
-                { quoted: mek },
-            );
-            await conn.sendMessage(from, {
-                react: { text: "✅", key: mek.key },
-            });
+            await m.react("✅");
+            return reply(formatSurebet(result, league));
         } catch (err) {
             console.error("surebet error:", err);
-            await conn.sendMessage(from, {
-                react: { text: "❌", key: mek.key },
-            });
-            reply("❌ Failed to fetch betting tips. Try again later.");
+            await m.react("❌");
+            return reply("❌ Failed to fetch predictions. Try again later.");
         }
     },
 );
@@ -952,4 +916,4 @@ ${config.FOOTER}`;
     },
 );
 
-module.exports = { normalizeLeague, formatLivescore, formatFixtures };
+module.exports = { normalizeLeague, formatLivescore, formatFixtures, formatSurebet };
