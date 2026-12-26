@@ -179,7 +179,7 @@ function sureTeam(name) {
         .replace(/\s+(City|Hotspur|Wanderers)$/i, "");
 }
 function formatSurebet(result, league) {
-    const matches = (result?.matches || []).slice(0, 10);
+    const matches = (result?.matches || []).slice(0, 20);
     const date = result?.date || new Date().toISOString().slice(0, 10);
     const blocks = matches.map((mt) => {
         const home = sureTeam(mt.home), away = sureTeam(mt.away);
@@ -216,7 +216,7 @@ cmd(
             const league = normalizeLeague(q);
             await m.react("⏳");
             const result = await princeFootball("surebet", {
-                limit: 10,
+                limit: 20,
                 ...(league ? { league } : {}),
             });
             if (!result?.matches?.length) {
