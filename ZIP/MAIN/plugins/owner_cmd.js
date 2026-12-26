@@ -51,6 +51,7 @@ const key = dbData.key;
 const { storenumrepdata } = require("../lib/numreply-db");
 const { validatePrefix, normalizePrefix, displayPrefix } = require("../lib/prefix");
 const updateState = require("../lib/update-state");
+const safeUpdate = require("../lib/safe-update");
 const { resolveJidPhone } = require("../lib/participants");
 
 const VV_MEDIA_TYPES = {
@@ -2329,77 +2330,54 @@ cmd(
                 );
             }
 
-            // Remember what we are about to install. On the next startup
-            // (after the loader re-downloads core files) this is promoted
-            // to the saved state and mirrored to the database.
+            const msg = await conn.sendMessage(from, {
+                text:
+                    "🔁 *Updating bot...*\n\n" +
+                    `🔖 ${updateState.shortSha(saved?.commit)} ➜ ${updateState.shortSha(latest.commit)}\n` +
+                    `📦 Version: ${latest.version || "?"}\n\n` +
+                    "⬇️ Downloading new files first.\n" +
+                    "Nothing is deleted until every file is verified.",
+            }, { quoted: mek });
+            // Progress edits are best-effort: a failed edit must never
+            // abort (or worse, half-finish) an update.
+            const progress = (text) => {
+                conn.sendMessage(from, { text, edit: msg.key }).catch(() => {});
+            };
+
+            // Download + verify + backup + swap. On any failure this
+            // throws with the specific reason and the running core is
+            // untouched, so we simply do not restart.
+            const result = await safeUpdate.performSafeUpdate({
+                user: userName,
+                repo: repoName,
+                commit: latest.commit,
+                rootDir: rootPath,
+                onProgress: progress,
+            });
+
+            // Only now record what was installed; startup promotes it.
             try {
                 updateState.writePending(latest, rootPath);
             } catch (e) {
                 console.log("update pending save failed:", e?.message);
             }
 
-            const msg = await conn.sendMessage(from, {
-                text:
-                    "🔁 *Updating bot...*\n\n" +
-                    `🔖 ${updateState.shortSha(saved?.commit)} ➜ ${updateState.shortSha(latest.commit)}\n` +
-                    `📦 Version: ${latest.version || "?"}\n\n` +
-                    "🧹 Cleaning old files...",
-            }, { quoted: mek });
-
-            // Helper to remove folders or files from root
-
-            const removeDir = async (relative, label) => {
-                const fullPath = path.join(rootPath, relative);
-                if (fs.existsSync(fullPath)) {
-                    fs.rmSync(fullPath, { recursive: true, force: true });
-                    await conn.sendMessage(from, {
-                        text: `✅ ${label} removed.`,
-                        edit: msg.key,
-                    });
-                } else {
-                    await conn.sendMessage(from, {
-                        text: `⚠️ ${label} not found.`,
-                        edit: msg.key,
-                    });
-                }
-            };
-
-            const removeFile = async (relative, label) => {
-                const fullPath = path.join(rootPath, relative);
-                if (fs.existsSync(fullPath)) {
-                    fs.unlinkSync(fullPath);
-                    await conn.sendMessage(from, {
-                        text: `✅ ${label} removed.`,
-                        edit: msg.key,
-                    });
-                } else {
-                    await conn.sendMessage(from, {
-                        text: `⚠️ ${label} not found.`,
-                        edit: msg.key,
-                    });
-                }
-            };
-
-            // Remove folders and file
-            await removeDir("lib", "Lib folder");
+            progress(
+                `✅ *Update installed* (${result.files} files)\n\n` +
+                "Previous version kept in .prince-backup.\n" +
+                restartMg,
+            );
             await sleep(1000);
-
-            await removeDir("plugins", "Plugins folder");
-            await sleep(1000);
-
-            await removeFile("index.js", "index.js file");
-            await sleep(1000);
-
-            // 🔄 Restart
-            await conn.sendMessage(from, { text: restartMg, edit: msg.key });
-            await sleep(1000);
-
             platformAwareRestart();
         } catch (error) {
             console.error("❌ Update failed:", error);
-            await conn.sendMessage(from, { text: "❌ Update Failed! Check Logs." },
-                { quoted: mek },
-            );
+            await conn.sendMessage(from, {
+                text:
+                    "❌ *Update failed*\n\n" +
+                    `Reason: ${safeUpdate.describeError(error)}\n\n` +
+                    "Your current version was not changed and the bot was not restarted. " +
+                    "Try again later; if it keeps failing, send this reason to the developer.",
+            }, { quoted: mek }).catch(() => {});
         }
     },
 );

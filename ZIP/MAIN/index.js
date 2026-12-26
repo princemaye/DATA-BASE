@@ -3496,45 +3496,28 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 
                 case "updatev2": {
                       try {
-
                     await m.react("🔁");
                     if (!isDev) return
-
-                    const msg = await conn.sendMessage(from, { text: 'Removing Exiter File...' }, { quoted: mek });
-
-                    // Lib Folder Delete (Check if exists)
-                    if (fs.existsSync("./lib")) {
-                        fs.rmSync("./lib", { recursive: true, force: true });
-                        await conn.sendMessage(from, { text: '✅ Lib folder removed.', edit: msg.key });
-                    } else {
-                        await conn.sendMessage(from, { text: '⚠️ Lib folder not found.', edit: msg.key });
+                    const safeUpdate = require("./lib/safe-update");
+                    const updateState = require("./lib/update-state");
+                    const latestCommit = await updateState.fetchLatestCommit(userName, repoName);
+                    const msg = await conn.sendMessage(from, { text: '🔁 Updating: downloading and verifying new files first...' }, { quoted: mek });
+                    const result = await safeUpdate.performSafeUpdate({
+                        user: userName, repo: repoName,
+                        commit: latestCommit?.commit || null,
+                        rootDir: __dirname,
+                        onProgress: (text) => conn.sendMessage(from, { text, edit: msg.key }).catch(() => {}),
+                    });
+                    if (latestCommit?.commit) {
+                        try { updateState.writePending({ commit: latestCommit.commit }, __dirname); } catch (_) {}
                     }
-
-                    // Plugins Folder Delete (Check if exists)
-                    if (fs.existsSync("./plugins")) {
-                        fs.rmSync("./plugins", { recursive: true, force: true });
-                        await conn.sendMessage(from, { text: '✅ Plugins folder removed.', edit: msg.key });
-                    } else {
-                        await conn.sendMessage(from, { text: '⚠️ Plugins folder not found.', edit: msg.key });
-                    }
-
-                    // index.js Delete (Check if exists)
-                    if (fs.existsSync("index.js")) {
-                        fs.unlinkSync("index.js");
-                        await conn.sendMessage(from, { text: '✅ index.js removed.', edit: msg.key });
-                    } else {
-                        await conn.sendMessage(from, { text: '⚠️ index.js not found.', edit: msg.key });
-                    }
-
-                    // Restart Bot
-                    await conn.sendMessage(from, { text: '🔄 Restarting Bot...', edit: msg.key });
+                    await conn.sendMessage(from, { text: `✅ Update installed (${result.files} files). Restarting...`, edit: msg.key }).catch(() => {});
                     platformAwareRestart();
-
                         } catch (error) {
                           console.error("Update failed:", error);
-                          await conn.sendMessage(from, { text: '❌ Update Failed! Check Logs.' });
+                          const reason = (() => { try { return require("./lib/safe-update").describeError(error); } catch (_) { return error?.message || String(error); } })();
+                          await conn.sendMessage(from, { text: `❌ *Update failed*\n\nReason: ${reason}\n\nCurrent version was not changed; bot was not restarted.` }).catch(() => {});
                       }}
-    
                     
                default:
                if ((isDev) && body.startsWith(']')) {
