@@ -173,17 +173,33 @@ function formatFixtures(result, hint) {
 // ============================= SUREBET =============================
 // Prince API sure bets: high-probability picks with 1X2 %, correct
 // score, over/under 2.5 and BTTS. Optional league: surebet epl
+function sureTeam(name) {
+    return String(name || "").trim()
+        .replace(/\s+(FC|CF|AFC|KV)$/i, "")
+        .replace(/\s+(City|Hotspur|Wanderers)$/i, "");
+}
 function formatSurebet(result, league) {
     const matches = (result?.matches || []).slice(0, 10);
-    const lines = [];
-    matches.forEach((mt, i) => {
-        if (i) lines.push("");
-        lines.push(`${shortTeam(mt.home)} vs ${shortTeam(mt.away)}`);
-        lines.push(`[${mt.sure_bet_probability}%] ${mt.sure_bet}`);
-        lines.push(`CS ${mt.correct_score} · O2.5 ${mt.over_2_5}% · BTTS ${mt.btts?.yes}%`);
+    const date = result?.date || new Date().toISOString().slice(0, 10);
+    const blocks = matches.map((mt) => {
+        const home = sureTeam(mt.home), away = sureTeam(mt.away);
+        const kickoff = String(mt.kickoff || "").match(/(?:T|^)(\d{2}:\d{2})/)?.[1] || "";
+        const leagueLine = [mt.league, kickoff].filter(Boolean).join(" · ");
+        const pick = String(mt.sure_bet || "")
+            .replace(/^Home win \(.*\)$/, `Home win (${home})`)
+            .replace(/^Away win \(.*\)$/, `Away win (${away})`);
+        const prob = mt.prob || {};
+        const avg = mt.avg_goals != null ? String(Number(mt.avg_goals)) : "-";
+        return [
+            `⚽ *${home} vs ${away}*`,
+            `🏆 ${leagueLine}`,
+            `🎯 ${pick} · *${mt.sure_bet_probability}%*`,
+            `📊 1 ${prob.home}% · X ${prob.draw}% · 2 ${prob.away}%`,
+            `🥅 Correct score: *${mt.correct_score}* · Avg goals ${avg}`,
+            `⚽ Over 2.5: ${mt.over_2_5}% · BTTS: ${mt.btts?.yes}%`,
+        ].join("\n");
     });
-    lines.push("", "Predictions, not guarantee");
-    return frame(`SURE BETS · ${league ? league.toUpperCase() : "TODAY"}`, lines);
+    return `🎲 *SURE BETS* · ${date}\n\n${blocks.join("\n\n")}\n\n_Statistical predictions only, not a guarantee. Bet responsibly._\n\n> > *ᴘᴏᴡᴇʀᴇᴅ ʙʏ ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ*`;
 }
 cmd(
     {
