@@ -97,22 +97,28 @@ async function princeFootball(path, params = {}) {
     return data.result;
 }
 function isLiveMatch(mt) {
-    return mt.minute != null || /live|half|1st|2nd/i.test(String(mt.status || ""));
+    return mt.live === true || mt.minute != null || /live|half|1st|2nd/i.test(String(mt.status || ""));
 }
 function formatLivescore(result, league) {
     const matches = [...(result?.matches || [])].sort((a, b) =>
-        (isLiveMatch(b) - isLiveMatch(a)) || String(a.time || "").localeCompare(String(b.time || "")));
+        (isLiveMatch(b) - isLiveMatch(a)) || String(a.kickoff || a.time || "").localeCompare(String(b.kickoff || b.time || "")));
     const shown = matches.slice(0, 15);
     let text = `⚽ *${league ? league.toUpperCase() : "FOOTBALL"}* · ${result?.date || ""}${result?.live ? ` · 🔴 ${result.live} live` : ""}`;
     for (const mt of shown) {
+        const home = mt.homeTeam || mt.home, away = mt.awayTeam || mt.away;
         if (isLiveMatch(mt) || /finished|full/i.test(String(mt.status || ""))) {
-            text += `\n${isLiveMatch(mt) ? "🔴" : "✅"} ${mt.homeTeam} *${mt.homeScore ?? 0}-${mt.awayScore ?? 0}* ${mt.awayTeam}${mt.minute != null ? ` · ${mt.minute}'` : ""}`;
+            const clock = mt.clock || (mt.minute != null ? `${mt.minute}'` : "");
+            text += `\n${isLiveMatch(mt) ? "🔴" : "✅"} ${home} *${mt.homeScore ?? mt.home_score ?? 0}-${mt.awayScore ?? mt.away_score ?? 0}* ${away}${clock ? ` · ${clock}` : ""}${/half/i.test(mt.status || "") ? " · HT" : ""}`;
+            const goals = (mt.events || []).filter(e => /goal/.test(e.type));
+            if (goals.length) text += `\n   ⚽ ${goals.map(g => `${g.player} ${g.minute || ""}`.trim()).join(", ")}`;
+            const reds = (mt.events || []).filter(e => e.type === "red_card");
+            if (reds.length) text += `\n   🟥 ${reds.map(g => `${g.player} ${g.minute || ""}`.trim()).join(", ")}`;
         } else {
-            text += `\n🕐 ${mt.time || ""} ${mt.homeTeam} vs ${mt.awayTeam}`;
+            text += `\n🕐 ${mt.time || ""} ${home} vs ${away}`;
         }
         if (!league && mt.league) text += `\n   _${mt.league}_`;
     }
-    if (matches.length > shown.length) text += `\n_…and ${matches.length - shown.length} more. Try .livescore epl_`;
+    if (matches.length > shown.length) text += `\n_…and ${matches.length - shown.length} more. Try livescore epl_`;
     return text + `\n\n> ${config.FOOTER}`;
 }
 function formatFixtures(result, hint) {
@@ -188,14 +194,14 @@ cmd(
         alias: ["live", "score", "livematch", "football"],
         desc: "Today's football scores, live first (optional league)",
         category: "sports",
-        use: "livescore [epl]",
+        use: "livescore [epl|live]",
         filename: __filename,
     },
     async (conn, mek, m, { from, q, reply }) => {
         try {
             const league = normalizeLeague(q);
             await m.react("⏳");
-            const result = await princeFootball("livescore", league ? { league } : {});
+            const result = await princeFootball("livescore", league === "live" ? { live: 1 } : league ? { league } : {});
             if (!result?.matches?.length) {
                 await m.react("❌");
                 return reply(`⚽ No ${league ? league.toUpperCase() + " " : ""}matches today.\nLeagues: epl, laliga, ucl, bundesliga, seriea, ligue1`);
