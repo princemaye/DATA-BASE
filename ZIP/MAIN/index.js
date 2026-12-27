@@ -3566,50 +3566,27 @@ if (typeof body === 'string' && body.startsWith("fch")) {
             await handleUpsertMessage(message);
         }
     });
-// ==================== SIMPLE ANTI-CALL HANDLER ====================
+// ==================== ANTI-CALL HANDLER ====================
+// Plain Baileys/keithbaileys can only reject calls. When anticall video
+// mode is on and the optional baileys-voip stack loads, its manager
+// answers video calls and plays the saved clip inside the call; the
+// 'call' event below is then skipped so calls are not also rejected.
+// Otherwise: reject + send the saved clip (video mode) or a notice.
+const anticall = require('./lib/anticall');
+if (String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true') {
+    const voip = anticall.ensureVoip(conn, config);
+    console.log(`[anticall] video mode on, in-call playback ${voip.active ? 'ready' : 'unavailable: ' + voip.reason}`);
+}
 conn.ev.on('call', async (calls) => {
     try {
-        // Don't process if anti-call is disabled
-        if (config.ANTI_CALL !== 'true') return;
-        
-        // Handle both array and single call
+        if (anticall.voipActive(conn)) return; // VoIP manager owns calls
         const callArray = Array.isArray(calls) ? calls : [calls];
-        
         for (const call of callArray) {
-            // Only process incoming call offers
-            if (call.status !== 'offer') continue;
-            
-            // Get the JID (could be lid or standard)
-            const callerJid = call.from || call.chatId;
-            const isGroupCall = call.isGroup || false;
-            const isVideoCall = call.isVideo || false;
-            
-            console.log(`📞 Incoming ${isVideoCall ? 'Video' : 'Audio'} ${isGroupCall ? 'Group' : 'Individual'} Call`);
-            
-            // Reject the call
-            await conn.rejectCall(call.id, callerJid).catch(e => {
-                console.log('Error rejecting call:', e.message);
-            });
-            
-            console.log(`🚫 Call rejected from: ${callerJid}`);
-            
-            // Send message in the same chat
-            try {
-                // Try to send a message to the caller/group
-                await conn.sendMessage(callerJid, {
-                    text: `📞 *Call Rejected*\n\n` +
-                          `⚠️ *Anti-call protection is active*\n` +
-                          `🚫 Your call has been automatically rejected\n` +
-                          `📞 Type: ${isGroupCall ? 'Group' : 'Individual'} ${isVideoCall ? 'Video' : 'Audio'}\n` +
-                          `⏰ Time: ${new Date().toLocaleString()}\n\n` +
-                          `_This is an automated message_`
-                });
-                console.log(`💬 Message sent to ${callerJid}`);
-            } catch (msgError) {
-                console.log(`❌ Could not send message to ${callerJid}:`, msgError.message);
+            const result = await anticall.handleCallEvent(conn, call, config);
+            if (result.action !== 'ignored') {
+                console.log(`📞 Anti-call: ${result.action} (${call.isVideo ? 'video' : 'audio'} from ${call.from || call.chatId})`);
             }
         }
-        
     } catch (error) {
         console.error('❌ Anti-call error:', error.message);
     }

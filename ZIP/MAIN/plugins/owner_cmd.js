@@ -53,6 +53,7 @@ const { validatePrefix, normalizePrefix, displayPrefix } = require("../lib/prefi
 const updateState = require("../lib/update-state");
 const safeUpdate = require("../lib/safe-update");
 const { resolveJidPhone } = require("../lib/participants");
+const anticall = require("../lib/anticall");
 
 const VV_MEDIA_TYPES = {
     imageMessage: "image",
@@ -721,6 +722,12 @@ cmd(
                     desc: "Cut the call or block the caller",
                 },
                 {
+                    key: "ANTI_CALL_VIDEO",
+                    name: "Call Video",
+                    type: "boolean",
+                    desc: "Answer video calls with saved clip (anticall video)",
+                },
+                {
                     key: "ANTI_DELETE",
                     name: "Anti Delete",
                     type: "boolean",
@@ -840,7 +847,7 @@ cmd(
             // one frame, icon + name + current-value pill per setting.
             const icons = {
                 ANTI_CALL: "📞", ANTI_LINK_ACTION: "🔗", ANTI_BAD_ACTION: "🤬",
-                STATUS_MENTION_ACTION: "📵", ANTI_CALL_ACTION: "☎️",
+                STATUS_MENTION_ACTION: "📵", ANTI_CALL_ACTION: "☎️", ANTI_CALL_VIDEO: "🎬",
                 ANTI_DELETE: "🗑️", AUTO_REACT: "💟", AUTO_BLOCK: "⛔",
                 AUTO_READ_MESSAGE: "✔️", AUTO_READ_STATUS: "👀",
                 AUTO_REACT_STATUS: "❤️", AUTO_VOICE: "🎙️", AUTO_STICKER: "🏷️",
@@ -3411,6 +3418,118 @@ chatManageCmd({
     react: "🔊",
     action: () => ({ method: "__chatModifyOnly", args: () => [], mod: () => ({ mute: null }) }),
 });
+
+// ── Anti-call ────────────────────────────────────────────────────
+// anticall on/off: reject incoming calls (existing behaviour).
+// Reply to a video with "anticall video": clip is auto-detected
+// (duration/orientation/size), saved, and incoming video calls are
+// answered with it playing inside the call when the optional VoIP
+// stack loads on this host; otherwise the call is rejected and the
+// clip is sent as a video message. See lib/anticall.js.
+cmd(
+    {
+        pattern: "anticall",
+        alias: ["anti-call", "anticallvideo"],
+        desc: "Anti-call: reject calls, or answer video calls with a saved clip",
+        category: "owner",
+        use: ".anticall video (reply to a video)",
+        react: "📞",
+        filename: __filename,
+    },
+    async (conn, mek, m, { from, q, quoted, reply, prefix, isOwners }) => {
+        try {
+            if (!isOwners) return reply(ownerMg);
+            const p = prefix || ".";
+            const parsed = anticall.parseAnticallArgs(q);
+            const saveSetting = async (key, value) => {
+                config[key] = value;
+                try { await ymd_db.input(tableName, key, value); } catch (_) {}
+                config[key] = value;
+            };
+
+            if (parsed.kind === "help") {
+                return reply(
+                    `📞 *Anti-Call*\n` +
+                    `${p}anticall on/off — reject calls\n` +
+                    `Reply a video: ${p}anticall video\n` +
+                    `${p}anticall video off — stop clip mode\n` +
+                    `${p}anticall status`,
+                );
+            }
+            if (parsed.kind === "on" || parsed.kind === "off") {
+                await saveSetting("ANTI_CALL", parsed.kind === "on" ? "true" : "false");
+                return reply(parsed.kind === "on"
+                    ? "✅ Anti-Call *ON* — incoming calls will be rejected."
+                    : "✅ Anti-Call *OFF*.");
+            }
+            if (parsed.kind === "video-off") {
+                await saveSetting("ANTI_CALL_VIDEO", "false");
+                return reply("✅ Anti-Call *video OFF* — video calls will be rejected like normal calls.");
+            }
+            if (parsed.kind === "status") {
+                const clip = anticall.loadClip();
+                return reply(
+                    `📞 *Anti-Call:* ${anticall.isOn(config, "ANTI_CALL") ? "ON" : "OFF"}\n` +
+                    `🎬 *Video clip mode:* ${anticall.isOn(config, "ANTI_CALL_VIDEO") ? "ON" : "OFF"}\n` +
+                    `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}` : "none — reply a video with " + p + "anticall video"}\n` +
+                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? "ready" : "not loaded (reject + send clip fallback)"}`,
+                );
+            }
+
+            // video-on: save a replied/current video if one is attached.
+            let buffer = null;
+            let metaHint = {};
+            const currentVideo = mek?.message?.videoMessage;
+            if (currentVideo) {
+                metaHint = currentVideo;
+                buffer = await downloadMediaMessage(mek, "buffer", {}, {
+                    reuploadRequest: conn.updateMediaMessage, logger: console,
+                });
+            } else {
+                const target = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : null);
+                const type = target?.type || target?.mtype || "";
+                const mimetype = target?.mimetype || target?.msg?.mimetype || "";
+                if (target && (type === "videoMessage" || mimetype.startsWith("video/"))) {
+                    metaHint = target.msg || target.videoMessage || {};
+                    buffer = await target.download();
+                }
+            }
+
+            let clip = anticall.loadClip();
+            if (Buffer.isBuffer(buffer) && buffer.length) {
+                clip = anticall.saveClip(buffer, metaHint);
+            }
+            if (!clip) {
+                return reply(`🎬 Reply to a video with *${p}anticall video* so I can save it as the anti-call clip.`);
+            }
+
+            await saveSetting("ANTI_CALL", "true");
+            await saveSetting("ANTI_CALL_VIDEO", "true");
+
+            // Try to load the VoIP stack; install it on demand once.
+            let voip = anticall.ensureVoip(conn, config);
+            if (!voip.active && /not installed/.test(voip.reason || "")) {
+                await reply("⏳ Installing call playback support (one time)…");
+                try {
+                    if (anticall.installVoipDeps()) {
+                        // Fresh require after install: clear the failed state
+                        // by using a new socket-keyed attempt via a shim conn.
+                        voip = anticall.ensureVoip(conn, config, {
+                            loadVoip: () => require("baileys-voip"),
+                        });
+                    }
+                } catch (e) {
+                    console.log("[anticall] voip install failed:", e.message);
+                }
+            }
+            return reply(anticall.formatVideoOn(clip, voip.active));
+        } catch (e) {
+            console.log("Anticall error:", e.message || e);
+            try { await m.react("❌"); } catch (_) {}
+            reply(`❌ Anti-Call failed: ${String(e.message || e).slice(0, 160)}`);
+        }
+    },
+);
 
 // ── Chat theme (ported from V6 Testm Cmds/Owner.js) ──────────────
 // Colour + doodle theme for everyone in the chat: preset themes,

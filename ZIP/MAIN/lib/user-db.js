@@ -10,6 +10,7 @@ let inputConfig = {
   ANTI_LINK_ACTION: "delete",
   ANTI_BAD_ACTION: "delete",
   ANTI_CALL_ACTION: "delete",
+  ANTI_CALL_VIDEO: "false",
   ANTI_DELETE: "false",
   PREFIX: ".",
   AUTO_REACT: "false",
@@ -253,6 +254,7 @@ class GitHubUserData {
     config.ANTI_LINK_ACTION = get.ANTI_LINK_ACTION || "delete";
     config.ANTI_BAD_ACTION = get.ANTI_BAD_ACTION || "delete";
     config.ANTI_CALL_ACTION = get.ANTI_CALL_ACTION || "block";
+    config.ANTI_CALL_VIDEO = get.ANTI_CALL_VIDEO || "false";
     config.ANTI_DELETE = get.ANTI_DELETE || "false";
     config.PREFIX = normalizePrefix(get.PREFIX);
     config.AUTO_REACT = get.AUTO_REACT || "false";
