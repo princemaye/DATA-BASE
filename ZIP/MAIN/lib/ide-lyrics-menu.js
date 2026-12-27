@@ -26,6 +26,10 @@ const PRESETS = [
   { orientation: "landscape", language: "python", style: "python", label: "Landscape · Python · Black" },
   { orientation: "portrait", language: "js", style: "pro", label: "Portrait · JavaScript · Pro" },
   { orientation: "landscape", language: "js", style: "pro", label: "Landscape · JavaScript · Pro" },
+  { orientation: "portrait", language: "js", style: "cinematic", label: "Portrait · JavaScript · Cinematic" },
+  { orientation: "landscape", language: "js", style: "cinematic", label: "Landscape · JavaScript · Cinematic" },
+  { orientation: "portrait", language: "python", style: "cinematic", label: "Portrait · Python · Cinematic" },
+  { orientation: "landscape", language: "python", style: "cinematic", label: "Landscape · Python · Cinematic" },
 ];
 
 const LANGUAGE_TOKENS = {
@@ -42,6 +46,7 @@ const STYLE_TOKENS = {
   error: "error",
   black: "python",
   pro: "pro",
+  cinematic: "cinematic", cine: "cinematic",
 };
 const ORIENTATION_TOKENS = {
   portrait: "portrait", vertical: "portrait",
