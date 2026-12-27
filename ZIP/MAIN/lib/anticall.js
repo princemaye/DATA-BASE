@@ -463,14 +463,15 @@ async function deriveVideoPassthrough(rootDir, options = {}) {
 }
 
 // ── Database persistence ─────────────────────────────────────────────
-// Clips live in the bot database (USER-DB repo, separate
-// USER-DATABASE/<bot>/anticall.json beside config.json so the config
-// file stays small), chunked base64 with sha256. Only the optimized
-// MP4 / M4A is stored; passthrough files are derived on restore.
-// Update/redeploy/reinstall therefore keeps the clips: on startup
-// the DB copy is restored to .prince-anticall, and an existing local
-// clip with no DB copy is migrated up automatically.
-let dbSync = { status: 'not checked yet', at: null, bytes: 0, reason: null };
+// The optimized clip is uploaded ONCE to Prince API permanent
+// hosting (public/anticall/<sha256>.mp4|m4a, no 24h cleanup) and
+// the bot database (USER-DB repo, USER-DATABASE/<bot>/anticall.json)
+// stores only the URL + metadata — small, no chunk limits. On
+// startup/update/redeploy the clip is downloaded back from the URL
+// to .prince-anticall and passthrough files are derived. If the
+// upload fails, the old chunked-base64 DB copy is kept as fallback.
+// Existing chunked DB clips migrate to a URL automatically.
+let dbSync = { status: 'not checked yet', at: null, bytes: 0, reason: null, urls: {} };
 function dbSyncState() { return dbSync; }
 
 function encodeChunks(buffer) {
@@ -489,6 +490,48 @@ function decodeChunks(entry) {
     if (entry.bytes && buffer.length !== entry.bytes) throw new Error('db clip size mismatch');
     if (entry.sha256 && crypto.createHash('sha256').update(buffer).digest('hex') !== entry.sha256) {
         throw new Error('db clip checksum mismatch');
+    }
+    return buffer;
+}
+
+const PRINCE_API_BASE = 'https://api.princetechn.com';
+
+// Upload one optimized clip to Prince API permanent hosting.
+// Returns { url, sha256, bytes } or throws with a short reason.
+async function uploadClipToPrinceApi(filePath, kind, options = {}) {
+    if (options.uploadImpl) return options.uploadImpl(filePath, kind);
+    const axios = require('axios');
+    const FormData = require('form-data');
+    const { PRINCE_API_KEY } = require('./prince-api');
+    const form = new FormData();
+    form.append('clip', fs.createReadStream(filePath), {
+        filename: kind === 'video' ? 'clip.mp4' : 'audio.m4a',
+        contentType: kind === 'video' ? 'video/mp4' : 'audio/mp4',
+    });
+    const { data } = await axios.post(
+        `${PRINCE_API_BASE}/api/anticall/upload?apikey=${encodeURIComponent(PRINCE_API_KEY)}&kind=${kind}`,
+        form,
+        { headers: form.getHeaders(), timeout: 5 * 60 * 1000, maxBodyLength: Infinity, maxContentLength: Infinity },
+    );
+    const result = data?.result || {};
+    if (!result.url || !/^https:\/\//.test(result.url)) {
+        throw new Error(data?.error || 'upload returned no URL');
+    }
+    return { url: result.url, sha256: result.sha256, bytes: result.bytes };
+}
+
+// Download a hosted clip back, verifying size + sha256 when known.
+async function downloadClipFromUrl(url, entry = {}, options = {}) {
+    if (options.downloadImpl) return options.downloadImpl(url, entry);
+    const axios = require('axios');
+    const { data } = await axios.get(url, {
+        responseType: 'arraybuffer', timeout: 5 * 60 * 1000,
+        maxContentLength: MAX_CLIP_BYTES,
+    });
+    const buffer = Buffer.from(data);
+    if (entry.bytes && buffer.length !== entry.bytes) throw new Error('downloaded clip size mismatch');
+    if (entry.sha256 && crypto.createHash('sha256').update(buffer).digest('hex') !== entry.sha256) {
+        throw new Error('downloaded clip checksum mismatch');
     }
     return buffer;
 }
@@ -538,38 +581,68 @@ async function persistClipsToDb(rootDir, options = {}) {
     const log = options.log || console.log;
     const adapter = options.dbAdapter || defaultDbAdapter();
     if (!adapter) {
-        dbSync = { status: 'unavailable', at: new Date().toISOString(), bytes: 0, reason: 'bot database not ready yet' };
+        dbSync = { status: 'unavailable', at: new Date().toISOString(), bytes: 0, reason: 'bot database not ready yet', urls: dbSync.urls || {} };
         return { saved: false, reason: dbSync.reason };
     }
-    const payload = buildDbPayload(rootDir);
-    if (!payload.video && !payload.audio) return { saved: false, reason: 'no clip to save' };
-    if (payload.totalBytes > MAX_DB_BYTES) {
-        const reason = `clip is ${(payload.totalBytes / 1048576).toFixed(1)}MB optimized, over the ${Math.round(MAX_DB_BYTES / 1048576)}MB database limit — use a shorter clip`;
-        dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
-        return { saved: false, reason };
+    const video = loadClip(rootDir);
+    const audio = loadAudioClip(rootDir);
+    if (!video && !audio) return { saved: false, reason: 'no clip to save' };
+    const payload = { version: 2, updatedAt: new Date().toISOString(), video: null, audio: null, totalBytes: 0 };
+    const urls = {};
+    let uploadError = null;
+    for (const [kind, clip] of [['video', video], ['audio', audio]]) {
+        if (!clip) continue;
+        const meta = kind === 'video'
+            ? { width: clip.width, height: clip.height, seconds: clip.seconds,
+                mimetype: clip.mimetype, savedAt: clip.savedAt, optimized: clip.optimized }
+            : { seconds: clip.seconds, mimetype: clip.mimetype,
+                savedAt: clip.savedAt, optimized: clip.optimized };
+        payload.totalBytes += clip.bytes;
+        try {
+            const up = await uploadClipToPrinceApi(clip.path, kind, options);
+            payload[kind] = { meta, url: up.url, sha256: up.sha256, bytes: up.bytes || clip.bytes };
+            urls[kind] = up.url;
+            log(`[anticall] ${kind} clip hosted at ${up.url}`);
+        } catch (e) {
+            // Upload failed: keep the chunked-base64 DB copy so the
+            // clip still survives redeploy, and say so in status.
+            uploadError = shortError(e);
+            log(`[anticall] ${kind} clip upload failed, keeping database copy:`, uploadError);
+            if (clip.bytes > MAX_DB_BYTES) {
+                const reason = `clip upload failed (${uploadError}) and clip is over the database limit`;
+                dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason, urls };
+                return { saved: false, reason };
+            }
+            payload[kind] = { meta, file: encodeChunks(fs.readFileSync(clip.path)) };
+        }
     }
     try {
         await adapter.write(payload);
         // Verify by reading back: a write that cannot be read back
-        // (e.g. GitHub Contents API empty content over 1MB) is NOT
-        // saved, and must never be reported as saved.
+        // is NOT saved, and must never be reported as saved.
         const back = await adapter.read();
         const matches = (kind) => !payload[kind]
-            || (back && back[kind] && back[kind].file
-                && back[kind].file.sha256 === payload[kind].file.sha256
-                && back[kind].file.bytes === payload[kind].file.bytes);
+            || (back && back[kind]
+                && (payload[kind].url
+                    ? back[kind].url === payload[kind].url
+                    : back[kind].file && back[kind].file.sha256 === payload[kind].file.sha256));
         if (!back || !matches('video') || !matches('audio')) {
             const reason = 'database write could not be verified by reading it back — clip kept locally only, try anticall video/audio again';
-            dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
+            dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason, urls };
             log('[anticall] database save NOT verified:', reason);
             return { saved: false, reason };
         }
-        dbSync = { status: 'saved + verified', at: new Date().toISOString(), bytes: payload.totalBytes, reason: null };
-        log(`[anticall] clips saved to database and verified (${(payload.totalBytes / 1024).toFixed(0)}KB)`);
-        return { saved: true, verified: true, bytes: payload.totalBytes };
+        dbSync = {
+            status: Object.keys(urls).length ? 'saved + verified (URL)' : 'saved + verified',
+            at: new Date().toISOString(), bytes: payload.totalBytes,
+            reason: uploadError ? `upload failed, database copy kept: ${uploadError}` : null,
+            urls,
+        };
+        log(`[anticall] clips saved and verified (${(payload.totalBytes / 1024).toFixed(0)}KB${Object.keys(urls).length ? ', URL in database' : ''})`);
+        return { saved: true, verified: true, bytes: payload.totalBytes, urls };
     } catch (e) {
         const reason = shortError(e);
-        dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
+        dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason, urls };
         log('[anticall] database save failed:', reason);
         return { saved: false, reason };
     }
@@ -586,29 +659,35 @@ async function restoreClipsFromDb(rootDir, options = {}) {
     fs.mkdirSync(paths.dir, { recursive: true });
     let restored = [];
     const newer = (dbSavedAt, local) => !local || String(dbSavedAt || '') > String(local.savedAt || '');
+    const entryBuffer = async (entry) => entry.url
+        ? downloadClipFromUrl(entry.url, entry, options)
+        : decodeChunks(entry.file);
     if (payload.video && newer(payload.video.meta?.savedAt, loadClip(rootDir))) {
-        fs.writeFileSync(paths.clip, decodeChunks(payload.video.file));
+        fs.writeFileSync(paths.clip, await entryBuffer(payload.video));
         for (const stale of [paths.h264, paths.pcm]) { try { fs.unlinkSync(stale); } catch (_) {} }
         const m = payload.video.meta || {};
         fs.writeFileSync(paths.meta, JSON.stringify({
             width: m.width || 0, height: m.height || 0, seconds: m.seconds || 0,
             orientation: orientationOf(m.width, m.height), mimetype: m.mimetype || 'video/mp4',
-            bytes: payload.video.file.bytes, savedAt: m.savedAt, optimized: m.optimized || null,
+            bytes: payload.video.bytes || payload.video.file?.bytes || fs.statSync(paths.clip).size, savedAt: m.savedAt, optimized: m.optimized || null,
         }, null, 2));
         restored.push('video');
     }
     if (payload.audio && newer(payload.audio.meta?.savedAt, loadAudioClip(rootDir))) {
-        fs.writeFileSync(paths.audio, decodeChunks(payload.audio.file));
+        fs.writeFileSync(paths.audio, await entryBuffer(payload.audio));
         try { fs.unlinkSync(paths.audioPcm); } catch (_) {}
         const m = payload.audio.meta || {};
         fs.writeFileSync(paths.audioMeta, JSON.stringify({
             seconds: m.seconds || 0, mimetype: m.mimetype || 'audio/mp4',
-            bytes: payload.audio.file.bytes, savedAt: m.savedAt, optimized: m.optimized || null,
+            bytes: payload.audio.bytes || payload.audio.file?.bytes || fs.statSync(paths.audio).size, savedAt: m.savedAt, optimized: m.optimized || null,
         }, null, 2));
         restored.push('audio');
     }
     if (restored.length) {
-        dbSync = { status: 'restored', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null };
+        const urls = {};
+        if (payload.video?.url) urls.video = payload.video.url;
+        if (payload.audio?.url) urls.audio = payload.audio.url;
+        dbSync = { status: 'restored', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null, urls };
         log(`[anticall] clips restored from database: ${restored.join(', ')}`);
         // Derive passthrough so first call is smooth.
         if (restored.includes('video')) await deriveVideoPassthrough(rootDir, options).catch(() => {});
@@ -641,10 +720,20 @@ async function syncClipsWithDb(rootDir, options = {}) {
             || (payload?.audio && (!localAudio || dbAudioAt > String(localAudio.savedAt || '')));
         if (needRestore) {
             const r = await restoreClipsFromDb(rootDir, { ...options, dbAdapter: adapter });
-            if (r.restored) return { action: 'restored', kinds: r.kinds };
+            if (r.restored) {
+                // Old chunked database copy: migrate it to a hosted
+                // URL now that the clip is local again.
+                if ((payload.video && !payload.video.url) || (payload.audio && !payload.audio.url)) {
+                    await persistClipsToDb(rootDir, { ...options, dbAdapter: adapter }).catch(() => {});
+                }
+                return { action: 'restored', kinds: r.kinds };
+            }
         }
         const needMigrate = (localVideo && String(localVideo.savedAt || '') > dbVideoAt)
-            || (localAudio && String(localAudio.savedAt || '') > dbAudioAt);
+            || (localAudio && String(localAudio.savedAt || '') > dbAudioAt)
+            // Chunked database copy with local clip present: move to URL.
+            || (localVideo && payload?.video && !payload.video.url)
+            || (localAudio && payload?.audio && !payload.audio.url);
         if (needMigrate) {
             // Optimize first so DB holds the small call-ready file.
             if (localVideo && !localVideo.optimized) await ensureOptimizedClip(rootDir, options).catch(() => {});
@@ -653,7 +742,10 @@ async function syncClipsWithDb(rootDir, options = {}) {
             return { action: r.saved ? 'migrated' : 'migrate-failed', reason: r.reason };
         }
         if (payload?.video || payload?.audio) {
-            dbSync = { status: 'saved', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null };
+            const urls = {};
+            if (payload.video?.url) urls.video = payload.video.url;
+            if (payload.audio?.url) urls.audio = payload.audio.url;
+            dbSync = { status: Object.keys(urls).length ? 'saved (URL)' : 'saved', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null, urls };
         }
         return { action: 'in-sync' };
     } catch (e) {
@@ -1360,6 +1452,7 @@ module.exports = {
     saveClip, loadClip, ensureOptimizedClip, clipSummary, formatVideoOn, formatAudioOn, parseAnticallArgs,
     saveAudioClip, loadAudioClip, ensureOptimizedAudio, deriveVideoPassthrough,
     buildDbPayload, persistClipsToDb, restoreClipsFromDb, syncClipsWithDb, dbSyncState,
+    uploadClipToPrinceApi, downloadClipFromUrl,
     encodeChunks, decodeChunks, MAX_DB_BYTES,
     isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,

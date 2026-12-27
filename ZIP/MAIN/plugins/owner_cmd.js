@@ -3529,6 +3529,8 @@ cmd(
                     `💾 *Saved video:* ${clip ? `yes${anticall.clipSummary(clip)}${clip.optimized ? ` · optimized ${clip.optimized.width}x${clip.optimized.height} ${clip.optimized.fps}fps` : " · optimizing…"}` : "none — reply a video with " + p + "anticall video"}\n` +
                     `💾 *Saved audio:* ${audioClip ? `yes (${audioClip.seconds}s)` : "none — reply audio/voice with " + p + "anticall audio"}\n` +
                     `🗄️ *Database:* ${db.status}${db.bytes ? ` (${(db.bytes / 1024).toFixed(0)}KB)` : ""}${db.reason ? ` — ${db.reason}` : ""}${db.status.startsWith("saved") || db.status === "restored" ? " — clips survive update/redeploy" : " — NOT safe yet: reply the clip with anticall video/audio again"}\n` +
+                    (db.urls?.video ? `🔗 *Video URL:*\n${db.urls.video}\n` : "") +
+                    (db.urls?.audio ? `🔗 *Audio URL:*\n${db.urls.audio}\n` : "") +
                     `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"}${anticall.voipState(conn).warmed ? ", warmed" : ""})` : `not loaded — ${anticall.voipState(conn).reason || "calls rejected silently"}`}\n` +
                     `📞 *Last call:* ${anticall.formatLastAttempt()}`,
                 );
