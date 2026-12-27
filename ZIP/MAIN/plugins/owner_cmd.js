@@ -3472,7 +3472,8 @@ cmd(
                     `📞 *Anti-Call:* ${anticall.isOn(config, "ANTI_CALL") ? "ON" : "OFF"}\n` +
                     `🎬 *Video clip mode:* ${anticall.isOn(config, "ANTI_CALL_VIDEO") ? "ON" : "OFF"}\n` +
                     `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}` : "none — reply a video with " + p + "anticall video"}\n` +
-                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? "ready" : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}`,
+                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"})` : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}\n` +
+                    `📞 *Last call:* ${anticall.formatLastAttempt()}`,
                 );
             }
 

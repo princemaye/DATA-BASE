@@ -168,6 +168,102 @@ function callVideoSize(meta, cap = 640) {
     return { width: even(width), height: even(height) };
 }
 
+// ── Diagnostics: last call attempt ───────────────────────────────────
+// The owner cannot see host logs from WhatsApp, so every stage of the
+// last call (offer seen, manager claimed it, accept ok/failed + reason,
+// fallback taken) is recorded here and shown by `anticall status`.
+let lastAttempt = null;
+const claimedCalls = new Map(); // callId -> { at, stage }
+
+function maskJid(jid) {
+    const user = String(jid || '').split('@')[0].split(':')[0];
+    if (!user) return 'unknown';
+    return user.length > 6 ? `${user.slice(0, 4)}…${user.slice(-2)}` : user;
+}
+
+function recordAttempt(patch = {}) {
+    lastAttempt = {
+        ...(lastAttempt && patch.id && lastAttempt.id === patch.id ? lastAttempt : {}),
+        ...patch,
+        at: new Date().toISOString(),
+    };
+    if (patch.id && patch.stage) {
+        claimedCalls.set(patch.id, { at: Date.now(), stage: patch.stage });
+        // Keep the claim map tiny: drop entries older than 10 minutes.
+        for (const [id, info] of claimedCalls) {
+            if (Date.now() - info.at > 10 * 60 * 1000) claimedCalls.delete(id);
+        }
+    }
+    return lastAttempt;
+}
+
+function lastCallAttempt() { return lastAttempt; }
+
+// A call is "claimed" once the VoIP manager's incoming handler (or an
+// accept/reject decision) has taken ownership of it. The index.js
+// 'call' watchdog waits for this before falling back to reject+clip,
+// so a manager that never sees the offer cannot leave calls ringing.
+function markClaimed(id, stage) {
+    if (id) recordAttempt({ id, stage: stage || 'claimed-by-voip' });
+}
+function isClaimed(id) { return !!id && claimedCalls.has(id); }
+async function waitForClaim(id, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (isClaimed(id)) return true;
+        await new Promise((r) => setTimeout(r, 200));
+    }
+    return isClaimed(id);
+}
+
+function formatLastAttempt(attempt = lastAttempt) {
+    if (!attempt) return 'none yet — no call seen since restart';
+    const when = attempt.at ? attempt.at.replace('T', ' ').slice(0, 19) + ' UTC' : '';
+    const bits = [
+        attempt.stage || 'seen',
+        attempt.isVideo === undefined ? '' : (attempt.isVideo ? 'video' : 'audio'),
+        attempt.isGroup ? 'group' : '',
+        attempt.from ? `from ${maskJid(attempt.from)}` : '',
+        attempt.dialer ? `dialer ${attempt.dialer}` : '',
+        when,
+    ].filter(Boolean);
+    return bits.join(' · ') + (attempt.reason ? `\n⚠️ Reason: ${String(attempt.reason).slice(0, 220)}` : '');
+}
+
+// keithbaileys (the fork this bot ships) is based on an older Baileys
+// than baileys-voip's peer: its socket has no getStatus() and no
+// logger. baileys-voip's host calls sock.getStatus() inside
+// isConnected() during call setup, so on keithbaileys the manager
+// loaded and reported "ready" but every accept threw
+// "sock.getStatus is not a function" and the call was never answered.
+// Shim the missing surface (only what is absent) before creating the
+// manager. Returns the names shimmed, for status/logs.
+function shimSocketForVoip(conn, log = console.log) {
+    const shimmed = [];
+    if (!conn || typeof conn !== 'object') return shimmed;
+    if (typeof conn.getStatus !== 'function') {
+        conn.getStatus = () => (conn.ws && conn.ws.isOpen ? 'open' : 'close');
+        shimmed.push('getStatus');
+    }
+    if (!conn.logger || typeof conn.logger.error !== 'function') {
+        const noop = () => {};
+        conn.logger = {
+            trace: noop, debug: noop,
+            info: (...a) => log('[anticall] voip:', ...a),
+            warn: (...a) => log('[anticall] voip warn:', ...a),
+            error: (...a) => log('[anticall] voip error:', ...a),
+            child: () => conn.logger,
+        };
+        shimmed.push('logger');
+    }
+    if (typeof conn.onUnexpectedError !== 'function') {
+        conn.onUnexpectedError = (err, where) =>
+            log(`[anticall] voip unexpected error${where ? ` (${where})` : ''}:`, err?.message || err);
+        shimmed.push('onUnexpectedError');
+    }
+    return shimmed;
+}
+
 // ── VoIP (optional, lazy) ────────────────────────────────────────────
 const voipStateByConn = new WeakMap();
 
@@ -257,16 +353,49 @@ async function ensureVoip(conn, config, options = {}) {
                 dialer = 'udp (node-datachannel unavailable)';
                 log(`[anticall] node-datachannel unavailable (${shortError(e)}), using UDP relay dialer`);
             }
-            if (String(process.env.ANTICALL_DIALER || '').toLowerCase() === 'udp'
+            if ((options.forceUdp || String(process.env.ANTICALL_DIALER || '').toLowerCase() === 'udp')
                 && typeof voip.createUdpDialer === 'function') {
                 managerOptions = { dialRelay: voip.createUdpDialer() };
                 dialer = 'udp (ANTICALL_DIALER=udp)';
             }
+            const shimmed = shimSocketForVoip(conn, log);
+            if (shimmed.length) log(`[anticall] shimmed socket for voip: ${shimmed.join(', ')}`);
             const manager = voip.createCallManager(conn, managerOptions);
-            manager.on('error', (e) => log('[anticall] voip error:', e?.message || e));
+            manager.on('error', (e) => {
+                log('[anticall] voip error:', e?.message || e);
+                recordAttempt({ stage: 'voip-error', reason: shortError(e), dialer });
+            });
+            manager.on('missed', (callId, reason) => {
+                log(`[anticall] call missed (${reason || 'remote'})`);
+                recordAttempt({ id: callId, stage: 'missed', reason: reason || 'remote', dialer });
+            });
+            manager.on('endedElsewhere', (callId, outcome) => {
+                recordAttempt({ id: callId, stage: `ended-elsewhere-${outcome || 'unknown'}`, dialer });
+            });
             manager.on('incoming', (offer) => {
-                handleVoipIncoming(offer, config, { ...options, voip }).catch((e) =>
-                    log('[anticall] voip incoming failed:', e?.message || e));
+                markClaimed(offer.id, 'claimed-by-voip');
+                handleVoipIncoming(offer, config, { ...options, voip, conn, dialer })
+                    .then(async (result) => {
+                        // Relay/dialer failures (e.g. Android-identity
+                        // relays with no auth_token for the data
+                        // channel) will fail every call the same way:
+                        // rebuild the manager once on the UDP dialer.
+                        if (result?.action === 'accept-failed'
+                            && /relay|dial|datachannel|auth_token|dtls|sctp/i.test(result.reason || '')
+                            && !dialer.startsWith('udp') && !options.triedUdp
+                            && typeof voip.createUdpDialer === 'function') {
+                            log('[anticall] relay dialer failed, rebuilding voip manager with UDP dialer');
+                            try { await manager.destroy?.(); } catch (_) {}
+                            voipStateByConn.delete(conn);
+                            const rebuilt = await ensureVoip(conn, config,
+                                { ...options, forceUdp: true, triedUdp: true });
+                            log(`[anticall] voip rebuilt for next call: ${rebuilt.active ? rebuilt.dialer : rebuilt.reason}`);
+                        }
+                    })
+                    .catch((e) => {
+                        log('[anticall] voip incoming failed:', e?.message || e);
+                        recordAttempt({ id: offer.id, stage: 'incoming-failed', reason: shortError(e), dialer });
+                    });
             });
             if (manager.ready && typeof manager.ready.then === 'function') {
                 await Promise.race([
@@ -277,7 +406,7 @@ async function ensureVoip(conn, config, options = {}) {
                     }),
                 ]);
             }
-            const state = { active: true, manager, voip, dialer };
+            const state = { active: true, manager, voip, dialer, shimmed };
             voipStateByConn.set(conn, state);
             log(`[anticall] baileys-voip call manager active (dialer: ${dialer})`);
             return state;
@@ -321,14 +450,77 @@ function voipState(conn) {
 
 async function handleVoipIncoming(offer, config, options = {}) {
     const voip = options.voip;
+    const log = options.log || console.log;
     const clip = (options.loadClip || loadClip)(options.rootDir);
+    const base = {
+        id: offer.id, from: offer.from || offer.caller,
+        isVideo: !!offer.isVideo, isGroup: !!offer.isGroup, dialer: options.dialer,
+    };
+    recordAttempt({ ...base, stage: 'incoming-seen' });
+    log(`[anticall] incoming ${base.isVideo ? 'video' : 'audio'}${base.isGroup ? ' group' : ''} call from ${maskJid(base.from)}`);
     const videoMode = isOn(config, 'ANTI_CALL') && isOn(config, 'ANTI_CALL_VIDEO')
         && offer.isVideo && !offer.isGroup && clip;
     if (!videoMode) {
+        const reason = !isOn(config, 'ANTI_CALL') ? 'anti-call is OFF'
+            : !isOn(config, 'ANTI_CALL_VIDEO') ? 'video clip mode is OFF'
+            : !offer.isVideo ? 'offer is not video (isVideo=false)'
+            : offer.isGroup ? 'group call'
+            : 'no saved clip';
         if (isOn(config, 'ANTI_CALL')) await offer.reject().catch(() => {});
-        return { action: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored' };
+        recordAttempt({ ...base, stage: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored', reason });
+        return { action: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored', reason };
     }
-    const call = await offer.accept({ video: true, fps: 15 });
+    let call;
+    try {
+        recordAttempt({ ...base, stage: 'accepting' });
+        const acceptPromise = offer.accept({ video: true, fps: 15 });
+        let timedOut = false;
+        call = await Promise.race([
+            acceptPromise,
+            new Promise((_, reject) => {
+                const t = setTimeout(() => {
+                    timedOut = true;
+                    reject(new Error('accept timed out after 25s (call setup never completed)'));
+                }, options.acceptTimeoutMs || 25000);
+                if (t.unref) t.unref();
+            }),
+        ]).catch((e) => {
+            // If accept lands after the timeout, hang it up so the
+            // caller is not left in a silent answered call.
+            if (timedOut) acceptPromise.then((late) => { try { late.hangup(); } catch (_) {} }).catch(() => {});
+            throw e;
+        });
+    } catch (e) {
+        const reason = shortError(e);
+        log('[anticall] accept failed:', reason);
+        recordAttempt({ ...base, stage: 'accept-failed', reason });
+        // Fallback so the caller still gets the clip: reject (best
+        // effort — the engine may already have consumed the offer)
+        // and send the saved clip as a video message.
+        await offer.reject().catch(() => {});
+        const conn = options.conn;
+        if (conn && base.from && typeof conn.sendMessage === 'function') {
+            await conn.sendMessage(base.from, {
+                video: fs.readFileSync(clip.path),
+                mimetype: clip.mimetype || 'video/mp4',
+                caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
+            }).catch(() => {});
+        }
+        return { action: 'accept-failed', reason };
+    }
+    recordAttempt({ ...base, stage: 'answered' });
+    log('[anticall] call answered, playing clip inside the call');
+    if (typeof call.on === 'function') {
+        call.on('stateChange', (from, to) => {
+            const status = to?.status || to;
+            log(`[anticall] call state: ${from?.status || from} -> ${status}`);
+            recordAttempt({ ...base, stage: `call-${String(status).toLowerCase()}` });
+        });
+        call.on('ended', () => {
+            const endReason = call.state?.endReason;
+            recordAttempt({ ...base, stage: 'call-ended', reason: endReason ? String(endReason) : undefined });
+        });
+    }
     const size = callVideoSize(clip);
     const videoPlayer = voip.createVideoPlayer();
     const audioPlayer = voip.createAudioPlayer();
@@ -353,6 +545,10 @@ async function handleCallEvent(conn, call, config, options = {}) {
     const isGroup = !!call.isGroup;
     const clip = (options.loadClip || loadClip)(options.rootDir);
     const videoMode = isOn(config, 'ANTI_CALL_VIDEO') && isVideo && !isGroup && clip;
+    recordAttempt({
+        id: call.id, from: callerJid, isVideo, isGroup,
+        stage: 'fallback-reject', reason: options.reason,
+    });
 
     await conn.rejectCall(call.id, callerJid).catch(() => {});
 
@@ -383,4 +579,6 @@ module.exports = {
     saveClip, loadClip, clipSummary, formatVideoOn, parseAnticallArgs,
     isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,
+    shimSocketForVoip, recordAttempt, lastCallAttempt, formatLastAttempt,
+    markClaimed, isClaimed, waitForClaim, maskJid,
 };

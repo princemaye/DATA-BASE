@@ -3573,18 +3573,56 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 // 'call' event below is then skipped so calls are not also rejected.
 // Otherwise: reject + send the saved clip (video mode) or a notice.
 const anticall = require('./lib/anticall');
-if (String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true') {
+const startAnticallVoip = () => {
+    if (String(config.ANTI_CALL_VIDEO).toLowerCase() !== 'true') return;
+    if (anticall.voipActive(conn)) return;
     // Background: installs the optional VoIP stack if a redeploy wiped
     // node_modules; calls fall back to reject+clip until it is ready.
     anticall.ensureVoipWithInstall(conn, config)
-        .then((voip) => console.log(`[anticall] video mode on, in-call playback ${voip.active ? 'ready' : 'unavailable: ' + voip.reason}`))
+        .then((voip) => console.log(`[anticall] video mode on, in-call playback ${voip.active ? `ready (dialer: ${voip.dialer})` : 'unavailable: ' + voip.reason}`))
         .catch((e) => console.log('[anticall] voip setup failed:', e.message || e));
-}
+};
+startAnticallVoip();
+// On a fresh boot config.ANTI_CALL_VIDEO is not loaded from the DB yet
+// when this block runs (startDB runs on connection open), so re-check
+// after open — otherwise the manager never starts after a restart
+// until the owner re-runs the anticall video command.
+conn.ev.on('connection.update', ({ connection }) => {
+    if (connection !== 'open') return;
+    setTimeout(startAnticallVoip, 5000);
+    setTimeout(startAnticallVoip, 20000);
+});
 conn.ev.on('call', async (calls) => {
     try {
-        if (anticall.voipActive(conn)) return; // VoIP manager owns calls
         const callArray = Array.isArray(calls) ? calls : [calls];
         for (const call of callArray) {
+            if (!call || call.status !== 'offer') {
+                if (call?.id) anticall.recordAttempt({ id: call.id, stage: `call-${call.status}` });
+                continue;
+            }
+            anticall.recordAttempt({
+                id: call.id, from: call.from || call.chatId,
+                isVideo: !!call.isVideo, isGroup: !!call.isGroup, stage: 'offer-seen',
+            });
+            console.log(`[anticall] offer seen: ${call.isVideo ? 'video' : 'audio'}${call.isGroup ? ' group' : ''} from ${anticall.maskJid(call.from || call.chatId)}, voip ${anticall.voipActive(conn) ? 'active' : 'not active'}`);
+            // Watchdog: when the VoIP manager should own this call,
+            // give it a few seconds to claim the offer. If it never
+            // does (manager not attached to this socket, ingest
+            // failure, still loading after a reconnect), fall back to
+            // reject + clip instead of leaving the call ringing —
+            // and record why, for `anticall status`.
+            const videoMode = String(config.ANTI_CALL).toLowerCase() === 'true'
+                && String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true';
+            if (videoMode && (anticall.voipActive(conn) || anticall.voipState(conn).pending)) {
+                const claimed = await anticall.waitForClaim(call.id, 6000);
+                if (claimed) continue; // manager owns it: answering/rejecting
+                console.log('[anticall] voip manager never claimed the offer, falling back to reject + clip');
+                const result = await anticall.handleCallEvent(conn, call, config, {
+                    reason: 'voip manager never claimed the offer (not attached to this socket or ingest failed)',
+                });
+                console.log(`📞 Anti-call: ${result.action} (${call.isVideo ? 'video' : 'audio'} from ${call.from || call.chatId})`);
+                continue;
+            }
             const result = await anticall.handleCallEvent(conn, call, config);
             if (result.action !== 'ignored') {
                 console.log(`📞 Anti-call: ${result.action} (${call.isVideo ? 'video' : 'audio'} from ${call.from || call.chatId})`);
