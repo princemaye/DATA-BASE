@@ -1345,7 +1345,7 @@ function createAllMediaOpener(sourceUrl, initialDownloadUrl) {
 }
 
 async function sendAllInOne(conn, m, mek, from, reply, rawUrl, { silent = false } = {}) {
-    const url = String(rawUrl || '').match(/https?:\/\/\S+/)?.[0];
+    const url = autoAlldl.extractSupportedLink(rawUrl) || String(rawUrl || '').match(/https?:\/\/\S+/)?.[0]?.replace(/[)\]}>.,!?;:'"]+$/g, '');
     if (!url) return await reply(needUrl, "🌐");
     await m.react("⏳");
     const result = await downloadAllFromPrinceApi(url);
@@ -1386,7 +1386,7 @@ async function sendAllInOne(conn, m, mek, from, reply, rawUrl, { silent = false 
 
 // `alldl auto on/off` (this chat), `alldl auto all on/off` (every
 // chat), `alldl auto status`. Owner only; persisted in the bot DB.
-async function handleAutoAlldlToggle(m, from, reply, parsed, prefix) {
+async function handleAutoAlldlToggle(m, from, reply, parsed, prefix, altChatId) {
     const usage = `🛰️ *Auto Download*\n` +
         `${prefix}alldl auto on — this chat\n` +
         `${prefix}alldl auto off — this chat\n` +
@@ -1394,7 +1394,7 @@ async function handleAutoAlldlToggle(m, from, reply, parsed, prefix) {
         `${prefix}alldl auto status`;
     if (parsed.action === 'usage') return await reply(usage);
     if (parsed.action === 'status') {
-        const here = autoAlldl.isAutoAlldlEnabled(config, from);
+        const here = autoAlldl.isAutoAlldlEnabled(config, from, altChatId);
         const global = String(config.AUTO_ALLDL_GLOBAL).toLowerCase() === 'true';
         return await reply(
             `🛰️ *Auto Download:* ${here ? 'ON ✅' : 'OFF'} (this chat)\n` +
@@ -1402,7 +1402,7 @@ async function handleAutoAlldlToggle(m, from, reply, parsed, prefix) {
             `Social links sent without a command ${here ? 'will download automatically.' : 'will not auto-download here.'}\n\n${usage}`
         );
     }
-    const patch = autoAlldl.autoAlldlPatch(config, from, parsed.scope, parsed.turnOn);
+    const patch = autoAlldl.autoAlldlPatch(config, from, parsed.scope, parsed.turnOn, altChatId);
     for (const [key, value] of Object.entries(patch)) {
         await ymd_db.input(dbData.tableName, key, value);
         if (config[key] !== value) throw new Error('Could not save the auto-download setting, try again.');
@@ -1422,12 +1422,12 @@ cmd({
     category: "download",
     use: "alldl <url> | alldl auto on/off",
     filename: __filename
-}, async (conn, m, mek, { from, q, reply, isOwners, prefix }) => {
+}, async (conn, m, mek, { from, q, reply, isOwners, prefix, remoteJidAlt }) => {
     try {
         const parsedAuto = autoAlldl.parseAutoAlldlArgs(q);
         if (parsedAuto) {
             if (!isOwners) return await reply("❌ Only the owner can change Auto Download.");
-            return await handleAutoAlldlToggle(m, from, reply, parsedAuto, prefix || '');
+            return await handleAutoAlldlToggle(m, from, reply, parsedAuto, prefix || '', remoteJidAlt || mek?.key?.remoteJidAlt);
         }
         await sendAllInOne(conn, m, mek, from, reply, q);
     } catch (e) {
@@ -1444,17 +1444,21 @@ cmd({
     on: "body",
     dontAddCommandList: true,
     filename: __filename
-}, async (conn, mek, m, { from, body, isCmd, isMe, isOwners, isGroup, isSudoGroup, isBanUser, reply }) => {
+}, async (conn, mek, m, { from, body, isCmd, isOwners, isGroup, isSudoGroup, isBanUser, remoteJidAlt, reply }) => {
     try {
-        if (isCmd || isMe || isBanUser || mek?.key?.fromMe) return;
-        if (!autoAlldl.isAutoAlldlEnabled(config, from)) return;
+        // Owner-sent links are fromMe/isMe (bot number) and MUST trigger;
+        // only the bot's own output (media/footer text) is loop-guarded.
+        if (isCmd || isBanUser) return;
+        if (autoAlldl.isBotSentMessage(mek, body)) return;
+        const altChatId = remoteJidAlt || mek?.key?.remoteJidAlt;
+        if (!autoAlldl.isAutoAlldlEnabled(config, from, altChatId)) return;
         // Respect Work Mode like commands do.
         if (config?.WORK_TYPE === 'private' && !isOwners && !isSudoGroup) return;
         if (config?.WORK_TYPE === 'only_group' && !isGroup && !isOwners) return;
         if (config?.WORK_TYPE === 'inbox' && isGroup && !isOwners && !isSudoGroup) return;
         const url = autoAlldl.extractSupportedLink(body);
         if (!url) return;
-        if (autoAlldlDedupe.checkAndMark(from, url)) return;
+        if (autoAlldlDedupe.checkAndMark(autoAlldl.normalizeChatId(from), url)) return;
         await sendAllInOne(conn, m, mek, from, async () => {}, url, { silent: true });
     } catch (e) {
         console.log('[auto-alldl]', e?.message || e);

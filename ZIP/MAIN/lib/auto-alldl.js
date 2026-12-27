@@ -29,7 +29,14 @@ function hostSupported(hostname) {
 // First supported social link in a message, or null. Trailing chat
 // punctuation (").", "!", ...) is not part of the link.
 function extractSupportedLink(body) {
-    const urls = String(body || '').match(/https?:\/\/[^\s<>"']+/gi) || [];
+    const text = String(body || '');
+    // TikTok share text often arrives with a bare short link, no scheme:
+    // "sent you a video vt.tiktok.com/ZSabc/" — treat it as https.
+    const urls = text.match(/https?:\/\/[^\s<>"']+/gi) || [];
+    if (!urls.length) {
+        const bare = text.match(/\b(?:[a-z0-9-]+\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com|pinterest\.com|snapchat\.com|threads\.net|vimeo\.com)\/[^\s<>"']*/i);
+        if (bare) urls.push('https://' + bare[0]);
+    }
     for (const raw of urls) {
         const cleaned = raw.replace(/[)\]}>.,!?;:'"]+$/g, '');
         try {
@@ -43,30 +50,71 @@ function extractSupportedLink(body) {
 const asList = (v) => (Array.isArray(v) ? v : []);
 const isTrue = (v) => v === true || String(v).toLowerCase() === 'true';
 
-function isAutoAlldlEnabled(config, chatId) {
-    if (!chatId) return false;
-    if (asList(config?.AUTO_ALLDL_DISABLED_CHATS).includes(chatId)) return false;
-    if (asList(config?.AUTO_ALLDL_CHATS).includes(chatId)) return true;
+// Chat JIDs arrive in more than one form for the same chat: phone JID
+// (123@s.whatsapp.net, sometimes with a :device suffix) vs LID
+// (456@lid, phone form in remoteJidAlt). The toggle may have been saved
+// under one form and the link arrive under the other, so compare
+// normalised aliases, never raw strings.
+function normalizeChatId(jid) {
+    const raw = String(jid || '').trim().toLowerCase();
+    if (!raw.includes('@')) return raw;
+    const [user, domain] = raw.split('@');
+    return `${user.split(':')[0]}@${domain}`;
+}
+
+function chatIdAliases(chatId, altChatId) {
+    return [...new Set([chatId, altChatId].map(normalizeChatId).filter(Boolean))];
+}
+
+function isAutoAlldlEnabled(config, chatId, altChatId) {
+    const aliases = chatIdAliases(chatId, altChatId);
+    if (!aliases.length) return false;
+    const disabled = asList(config?.AUTO_ALLDL_DISABLED_CHATS).map(normalizeChatId);
+    if (aliases.some((a) => disabled.includes(a))) return false;
+    const enabled = asList(config?.AUTO_ALLDL_CHATS).map(normalizeChatId);
+    if (aliases.some((a) => enabled.includes(a))) return true;
     return isTrue(config?.AUTO_ALLDL_GLOBAL);
+}
+
+// Loop guard for owner-sent (fromMe) links: the owner typing/pasting a
+// link from the bot number IS fromMe and must trigger, but the bot's own
+// output must not re-trigger itself. Bot output is media/document with a
+// footer caption, or text carrying the Prince Tech footer; a plain
+// conversation/extendedText link with no footer is a human-sent link.
+const BOT_FOOTER_RE = /powered by prince tech|ᴘᴏᴡᴇʀᴇᴅ ʙʏ ᴘʀɪɴᴄᴇ ᴛᴇᴄʜ/i;
+function isBotSentMessage(mek, body) {
+    if (!mek?.key?.fromMe) return false;
+    if (BOT_FOOTER_RE.test(String(body || ''))) return true;
+    const msg = mek.message || {};
+    const inner = msg.ephemeralMessage?.message || msg.viewOnceMessage?.message
+        || msg.viewOnceMessageV2?.message || msg;
+    const type = Object.keys(inner)[0] || '';
+    // Human link shares are conversation / extendedTextMessage (link
+    // preview). Anything else fromMe (video/document/image/audio the bot
+    // just sent, reactions, protocol) is bot output.
+    return type !== 'conversation' && type !== 'extendedTextMessage';
 }
 
 // Returns the config patches for a toggle, or null for status/unknown.
 // scope: 'chat' | 'global'; turnOn: boolean.
-function autoAlldlPatch(config, chatId, scope, turnOn) {
+function autoAlldlPatch(config, chatId, scope, turnOn, altChatId) {
     if (scope === 'global') {
         return { AUTO_ALLDL_GLOBAL: turnOn ? 'true' : 'false' };
     }
-    const enabled = asList(config?.AUTO_ALLDL_CHATS);
-    const disabled = asList(config?.AUTO_ALLDL_DISABLED_CHATS);
+    // Save every alias form of this chat so a later link arriving under
+    // the LID form still matches a toggle saved under the phone form.
+    const aliases = chatIdAliases(chatId, altChatId);
+    const enabled = asList(config?.AUTO_ALLDL_CHATS).map(normalizeChatId);
+    const disabled = asList(config?.AUTO_ALLDL_DISABLED_CHATS).map(normalizeChatId);
     if (turnOn) {
         return {
-            AUTO_ALLDL_CHATS: enabled.includes(chatId) ? enabled : [...enabled, chatId],
-            AUTO_ALLDL_DISABLED_CHATS: disabled.filter((c) => c !== chatId),
+            AUTO_ALLDL_CHATS: [...new Set([...enabled, ...aliases])],
+            AUTO_ALLDL_DISABLED_CHATS: disabled.filter((c) => !aliases.includes(c)),
         };
     }
     return {
-        AUTO_ALLDL_CHATS: enabled.filter((c) => c !== chatId),
-        AUTO_ALLDL_DISABLED_CHATS: disabled.includes(chatId) ? disabled : [...disabled, chatId],
+        AUTO_ALLDL_CHATS: enabled.filter((c) => !aliases.includes(c)),
+        AUTO_ALLDL_DISABLED_CHATS: [...new Set([...disabled, ...aliases])],
     };
 }
 
@@ -116,7 +164,10 @@ module.exports = {
     SUPPORTED_HOSTS,
     hostSupported,
     extractSupportedLink,
+    normalizeChatId,
+    chatIdAliases,
     isAutoAlldlEnabled,
+    isBotSentMessage,
     autoAlldlPatch,
     parseAutoAlldlArgs,
     createAutoAlldlDedupe,

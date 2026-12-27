@@ -2798,7 +2798,7 @@ const publicChatbotWorkTypeOk = !(config?.WORK_TYPE === 'private' && !isOwners)
     && !(config?.WORK_TYPE === 'only_group' && !isGroup && !isOwners)
     && !(config?.WORK_TYPE === 'inbox' && isGroup && !isOwners);
 const publicChatbotText = String(body || '').replace(/@\d{5,}/g, '').trim();
-const autoAlldlWillHandle = autoAlldl.isAutoAlldlEnabled(config, from) && Boolean(autoAlldl.extractSupportedLink(body));
+const autoAlldlWillHandle = autoAlldl.isAutoAlldlEnabled(config, from, mek.key?.remoteJidAlt) && Boolean(autoAlldl.extractSupportedLink(body));
 if (config?.AI_MODE === 'true' && !isMe && !isCmd && !autoAlldlWillHandle && publicChatbotWorkTypeOk
     && publicChatbotText.length >= 2 && publicChatbotText.length <= 1000
     && !/^\d+(\.\d+)?$/.test(publicChatbotText)
@@ -3362,6 +3362,7 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                             repoName,
                             botLid, 
                             botLid2,
+                            remoteJidAlt: mek.key?.remoteJidAlt,
                             dbData,
                            warning_db: warning_db || null
                         });
@@ -3405,7 +3406,8 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                         userName,
                         repoName,
                         botLid,
-                        botLid2
+                        botLid2,
+                        remoteJidAlt: mek.key?.remoteJidAlt
                     })
                 } else if (mek.q && command.on === "text") {
                     command.function(conn, mek, m, {
