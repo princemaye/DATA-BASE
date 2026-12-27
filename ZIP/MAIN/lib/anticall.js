@@ -24,10 +24,32 @@ const CLIP_DIR_NAME = '.prince-anticall';
 const MAX_CLIP_BYTES = 64 * 1024 * 1024;
 const MAX_CLIP_SECONDS = 300;
 const VOIP_PACKAGES = ['baileys@^7.3.0', 'baileys-voip@0.1.3', 'node-datachannel@^0.33.6'];
+// Call-friendly encode profile. baileys-voip's createVideoResource
+// otherwise re-encodes LIVE during the call with two ffmpeg processes
+// (decode to raw + libx264) plus a third for audio — on a small dyno
+// that starves the relay and the caller sees stutter / audio-only.
+// So the clip is transcoded ONCE when saved (or on first status /
+// startup after an update) to this profile, and the call plays the
+// pre-encoded Annex-B H.264 + raw PCM straight through: zero ffmpeg
+// processes while the call is up.
+const CALL_VIDEO = {
+    fps: 15,
+    bitrate: 450_000, // ~450 kbit/s video: smooth on weak uplinks
+    keyframeInterval: 15, // IDR every 1s: fast picture recovery
+    maxWidth: 360,
+    maxHeight: 640,
+};
+const OPTIMIZE_VERSION = 1;
 
 function clipPaths(rootDir) {
     const dir = path.join(rootDir || path.join(__dirname, '..'), CLIP_DIR_NAME);
-    return { dir, clip: path.join(dir, 'clip.mp4'), meta: path.join(dir, 'clip.json') };
+    return {
+        dir,
+        clip: path.join(dir, 'clip.mp4'),
+        meta: path.join(dir, 'clip.json'),
+        h264: path.join(dir, 'clip.h264'), // Annex-B passthrough for the call
+        pcm: path.join(dir, 'clip.pcm'), // s16le mono 16 kHz raw audio
+    };
 }
 
 function orientationOf(width, height) {
@@ -106,6 +128,10 @@ function saveClip(buffer, metaHint = {}, rootDir) {
         throw new Error(`video is over ${MAX_CLIP_SECONDS}s`);
     }
     fs.renameSync(tmp, paths.clip);
+    // A new clip invalidates any pre-encoded call files from the old one.
+    for (const stale of [paths.h264, paths.pcm]) {
+        try { fs.unlinkSync(stale); } catch (_) {}
+    }
     const saved = { ...meta, bytes: buffer.length, savedAt: new Date().toISOString() };
     fs.writeFileSync(paths.meta, JSON.stringify(saved, null, 2));
     return saved;
@@ -115,11 +141,165 @@ function loadClip(rootDir) {
     const paths = clipPaths(rootDir);
     try {
         if (!fs.existsSync(paths.clip)) return null;
-        const meta = normalizeMeta(JSON.parse(fs.readFileSync(paths.meta, 'utf8')));
-        return { ...meta, path: paths.clip, bytes: fs.statSync(paths.clip).size };
+        const raw = JSON.parse(fs.readFileSync(paths.meta, 'utf8'));
+        const meta = normalizeMeta(raw);
+        const optimized = raw.optimized?.version === OPTIMIZE_VERSION
+            && fs.existsSync(paths.h264) && fs.statSync(paths.h264).size > 0
+            ? raw.optimized : null;
+        return {
+            ...meta,
+            path: paths.clip,
+            bytes: fs.statSync(paths.clip).size,
+            savedAt: raw.savedAt,
+            optimized,
+            h264Path: optimized ? paths.h264 : null,
+            pcmPath: optimized && fs.existsSync(paths.pcm) && fs.statSync(paths.pcm).size > 0
+                ? paths.pcm : null,
+            optimizeError: raw.optimizeError || null,
+        };
     } catch (_) {
         return null;
     }
+}
+
+// Run ffmpeg async (never blocks the bot), capturing the tail of
+// stderr for the failure reason.
+function runFfmpeg(args, options = {}) {
+    return new Promise((resolve) => {
+        let child;
+        try {
+            child = (options.spawnImpl || spawn)(findFfmpeg(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        } catch (e) {
+            return resolve({ ok: false, code: null, tail: shortError(e) });
+        }
+        let err = '';
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} },
+            options.timeoutMs || 10 * 60 * 1000);
+        if (timer.unref) timer.unref();
+        child.stderr?.on('data', (d) => { err = (err + d).slice(-3000); });
+        child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, code: null, tail: shortError(e) }); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ ok: code === 0, code, tail: err.trim().split('\n').slice(-4).join(' ') });
+        });
+    });
+}
+
+// Transcode the saved clip once to the call profile and derive the
+// passthrough files the call actually plays:
+//   clip.mp4  optimized MP4 (fallback video message + source of truth)
+//   clip.h264 Annex-B Constrained Baseline, IDR every 1s, SPS/PPS
+//             repeated — fed to baileys-voip as VideoStreamType.H264
+//   clip.pcm  s16le mono 16 kHz — fed as StreamType.Raw
+// Neither needs ffmpeg during the call. Failure keeps the raw clip
+// (live re-encode path still works, just heavier) and records why.
+const optimizeInFlight = new Map(); // dir -> Promise
+async function ensureOptimizedClip(rootDir, options = {}) {
+    const paths = clipPaths(rootDir);
+    const clip = (options.loadClip || loadClip)(rootDir);
+    if (!clip) return null;
+    if (clip.optimized && !options.force) return clip;
+    if (optimizeInFlight.has(paths.dir)) return optimizeInFlight.get(paths.dir);
+    const log = options.log || console.log;
+    const attempt = (async () => {
+        const stamp = `${process.pid}-${Date.now()}`;
+        const tmpMp4 = path.join(paths.dir, `clip.opt-${stamp}.mp4`);
+        const tmpH264 = path.join(paths.dir, `clip.opt-${stamp}.h264`);
+        const tmpPcm = path.join(paths.dir, `clip.opt-${stamp}.pcm`);
+        const cleanup = () => {
+            for (const f of [tmpMp4, tmpH264, tmpPcm]) { try { fs.unlinkSync(f); } catch (_) {} }
+        };
+        try {
+            const size = callVideoSize(clip);
+            const vf = `scale=w='min(${CALL_VIDEO.maxWidth},iw)':h='min(${CALL_VIDEO.maxHeight},ih)'`
+                + `:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=${CALL_VIDEO.fps},format=yuv420p`;
+            const enc = await runFfmpeg([
+                '-hide_banner', '-loglevel', 'error', '-y', '-i', paths.clip,
+                '-map', '0:v:0', '-map', '0:a?',
+                '-vf', vf,
+                '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.1',
+                '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+                '-b:v', String(CALL_VIDEO.bitrate),
+                '-maxrate', String(CALL_VIDEO.bitrate),
+                '-bufsize', String(Math.round(CALL_VIDEO.bitrate / 2)),
+                '-g', String(CALL_VIDEO.keyframeInterval),
+                '-keyint_min', String(CALL_VIDEO.keyframeInterval),
+                '-sc_threshold', '0', '-bf', '0',
+                '-x264-params', 'repeat-headers=1',
+                '-bsf:v', 'h264_metadata=aud=insert',
+                '-c:a', 'aac', '-ac', '1', '-ar', '48000', '-b:a', '64k',
+                '-movflags', '+faststart',
+                tmpMp4,
+            ], options);
+            if (!enc.ok) throw new Error(`transcode failed (${enc.code}): ${enc.tail}`);
+            // Cheap stream copies out of the optimized MP4 — no second encode.
+            const h264 = await runFfmpeg([
+                '-hide_banner', '-loglevel', 'error', '-y', '-i', tmpMp4,
+                '-map', '0:v:0', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb',
+                '-f', 'h264', tmpH264,
+            ], options);
+            if (!h264.ok) throw new Error(`h264 extract failed (${h264.code}): ${h264.tail}`);
+            let pcm = await runFfmpeg([
+                '-hide_banner', '-loglevel', 'error', '-y', '-i', tmpMp4,
+                '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', tmpPcm,
+            ], options);
+            if (!pcm.ok) {
+                // Silent clip: synthesize silence so the audio player
+                // still has a raw stream of the right length.
+                pcm = await runFfmpeg([
+                    '-hide_banner', '-loglevel', 'error', '-y',
+                    '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono',
+                    '-t', String(Math.max(1, clip.seconds || 30)),
+                    '-f', 's16le', tmpPcm,
+                ], options);
+            }
+            if (!pcm.ok) throw new Error(`audio extract failed (${pcm.code}): ${pcm.tail}`);
+            // A newer clip saved while we transcoded wins; drop ours.
+            const current = (options.loadClip || loadClip)(rootDir);
+            if (!current || current.savedAt !== clip.savedAt) { cleanup(); return current; }
+            const probed = probeClipFile(tmpMp4);
+            fs.renameSync(tmpMp4, paths.clip);
+            fs.renameSync(tmpH264, paths.h264);
+            fs.renameSync(tmpPcm, paths.pcm);
+            const meta = {
+                width: probed.width || size.width,
+                height: probed.height || size.height,
+                seconds: probed.seconds || clip.seconds,
+                orientation: orientationOf(probed.width || size.width, probed.height || size.height),
+                mimetype: 'video/mp4',
+                bytes: fs.statSync(paths.clip).size,
+                savedAt: clip.savedAt,
+                optimized: {
+                    version: OPTIMIZE_VERSION,
+                    width: probed.width || size.width,
+                    height: probed.height || size.height,
+                    fps: CALL_VIDEO.fps,
+                    bitrate: CALL_VIDEO.bitrate,
+                    at: new Date().toISOString(),
+                },
+            };
+            fs.writeFileSync(paths.meta, JSON.stringify(meta, null, 2));
+            log(`[anticall] clip optimized for calls: ${meta.width}x${meta.height} ${CALL_VIDEO.fps}fps `
+                + `${Math.round(CALL_VIDEO.bitrate / 1000)}kbps, ${(meta.bytes / 1024).toFixed(0)}KB`);
+            return (options.loadClip || loadClip)(rootDir);
+        } catch (e) {
+            cleanup();
+            const reason = shortError(e);
+            log('[anticall] clip optimize failed, keeping raw clip:', reason);
+            try {
+                const raw = JSON.parse(fs.readFileSync(paths.meta, 'utf8'));
+                if (raw.savedAt === clip.savedAt) {
+                    raw.optimizeError = reason;
+                    fs.writeFileSync(paths.meta, JSON.stringify(raw, null, 2));
+                }
+            } catch (_) {}
+            return (options.loadClip || loadClip)(rootDir);
+        } finally {
+            optimizeInFlight.delete(paths.dir);
+        }
+    })();
+    optimizeInFlight.set(paths.dir, attempt);
+    return attempt;
 }
 
 function clipSummary(input) {
@@ -158,12 +338,14 @@ function isOn(config, key) {
     return String(config?.[key] ?? '').toLowerCase() === 'true';
 }
 
-// Even dimensions, capped, aspect preserved — baileys-voip requires
-// positive even width/height for createVideoResource.
-function callVideoSize(meta, cap = 640) {
+// Even dimensions inside the call box (360x640), aspect preserved,
+// never upscaled — baileys-voip requires positive even width/height
+// for createVideoResource, and a small frame is what keeps the
+// relay smooth on a weak uplink.
+function callVideoSize(meta) {
     let { width, height } = normalizeMeta(meta);
-    if (!width || !height) { width = 360; height = 640; }
-    const scale = Math.min(1, cap / Math.max(width, height));
+    if (!width || !height) { width = CALL_VIDEO.maxWidth; height = CALL_VIDEO.maxHeight; }
+    const scale = Math.min(1, CALL_VIDEO.maxWidth / width, CALL_VIDEO.maxHeight / height);
     const even = (n) => Math.max(2, Math.round(n * scale / 2) * 2);
     return { width: even(width), height: even(height) };
 }
@@ -443,6 +625,10 @@ async function ensureVoip(conn, config, options = {}) {
             const state = { active: true, manager, voip, dialer, shimmed };
             voipStateByConn.set(conn, state);
             log(`[anticall] baileys-voip call manager active (dialer: ${dialer})`);
+            // Existing clip from before the optimize profile existed:
+            // transcode it now in the background so the first call
+            // after update/restart is already passthrough.
+            ensureOptimizedClip(options.rootDir, { log }).catch(() => {});
             return state;
         } catch (e) {
             const state = { active: false, reason: `baileys-voip failed to start: ${shortError(e)}` };
@@ -507,7 +693,7 @@ async function handleVoipIncoming(offer, config, options = {}) {
     let call;
     try {
         recordAttempt({ ...base, stage: 'accepting' });
-        const acceptPromise = offer.accept({ video: true, fps: 15 });
+        const acceptPromise = offer.accept({ video: true, fps: CALL_VIDEO.fps });
         let timedOut = false;
         call = await Promise.race([
             acceptPromise,
@@ -555,15 +741,40 @@ async function handleVoipIncoming(offer, config, options = {}) {
             recordAttempt({ ...base, stage: 'call-ended', reason: endReason ? String(endReason) : undefined });
         });
     }
-    const size = callVideoSize(clip);
+    const size = clip.optimized
+        ? { width: clip.optimized.width, height: clip.optimized.height }
+        : callVideoSize(clip);
     const videoPlayer = voip.createVideoPlayer();
     const audioPlayer = voip.createAudioPlayer();
     call.subscribe(videoPlayer);
     call.subscribe(audioPlayer);
-    // Start resources before Active so media is ready when relay opens;
-    // players only send while the call is connected.
-    videoPlayer.play(voip.createVideoResource(clip.path, { ...size, fps: 15 }));
-    try { audioPlayer.play(voip.createAudioResource(clip.path)); } catch (_) { /* silent clip */ }
+    // Optimized clip: pre-encoded Annex-B + raw PCM pass straight
+    // through, zero ffmpeg during the call. Raw clip (not optimized
+    // yet / transcode failed): baileys-voip re-encodes live, so pin
+    // it to the same low profile and optimize in the background so
+    // the NEXT call is passthrough.
+    if (clip.h264Path) {
+        videoPlayer.play(voip.createVideoResource(clip.h264Path, {
+            ...size,
+            fps: CALL_VIDEO.fps,
+            bitrate: CALL_VIDEO.bitrate,
+            keyframeInterval: CALL_VIDEO.keyframeInterval,
+            inputType: voip.VideoStreamType?.H264 ?? 'h264',
+        }));
+    } else {
+        ensureOptimizedClip(options.rootDir, { log }).catch(() => {});
+        videoPlayer.play(voip.createVideoResource(clip.path, {
+            ...size,
+            fps: CALL_VIDEO.fps,
+            bitrate: CALL_VIDEO.bitrate,
+            keyframeInterval: CALL_VIDEO.keyframeInterval,
+        }));
+    }
+    try {
+        audioPlayer.play(clip.pcmPath
+            ? voip.createAudioResource(clip.pcmPath, { inputType: voip.StreamType?.Raw ?? 'raw' })
+            : voip.createAudioResource(clip.path));
+    } catch (_) { /* silent clip */ }
     const hangupMs = Math.max(5000, (clip.seconds || 30) * 1000 + 2000);
     const timer = setTimeout(() => { try { call.hangup(); } catch (_) {} }, hangupMs);
     if (timer.unref) timer.unref();
@@ -608,9 +819,9 @@ async function handleCallEvent(conn, call, config, options = {}) {
 }
 
 module.exports = {
-    CLIP_DIR_NAME, MAX_CLIP_BYTES, MAX_CLIP_SECONDS, VOIP_PACKAGES,
+    CLIP_DIR_NAME, MAX_CLIP_BYTES, MAX_CLIP_SECONDS, VOIP_PACKAGES, CALL_VIDEO,
     clipPaths, orientationOf, normalizeMeta, parseFfmpegProbe, probeClipFile,
-    saveClip, loadClip, clipSummary, formatVideoOn, parseAnticallArgs,
+    saveClip, loadClip, ensureOptimizedClip, clipSummary, formatVideoOn, parseAnticallArgs,
     isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,
     shimSocketForVoip, recordAttempt, lastCallAttempt, formatLastAttempt,

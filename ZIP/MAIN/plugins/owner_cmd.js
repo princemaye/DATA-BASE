@@ -3468,10 +3468,12 @@ cmd(
             }
             if (parsed.kind === "status") {
                 const clip = anticall.loadClip();
+                // Upgrade a pre-optimization clip in the background.
+                if (clip && !clip.optimized) anticall.ensureOptimizedClip().catch(() => {});
                 return reply(
                     `📞 *Anti-Call:* ${anticall.isOn(config, "ANTI_CALL") ? "ON" : "OFF"}\n` +
                     `🎬 *Video clip mode:* ${anticall.isOn(config, "ANTI_CALL_VIDEO") ? "ON" : "OFF"}\n` +
-                    `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}` : "none — reply a video with " + p + "anticall video"}\n` +
+                    `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}${clip.optimized ? ` · optimized ${clip.optimized.width}x${clip.optimized.height} ${clip.optimized.fps}fps` : " · optimizing for smooth call playback…"}` : "none — reply a video with " + p + "anticall video"}\n` +
                     `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"})` : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}\n` +
                     `📞 *Last call:* ${anticall.formatLastAttempt()}`,
                 );
@@ -3502,6 +3504,13 @@ cmd(
             }
             if (!clip) {
                 return reply(`🎬 Reply to a video with *${p}anticall video* so I can save it as the anti-call clip.`);
+            }
+            // Pre-transcode once to the call profile (360x640 max,
+            // 15fps, ~450kbps, IDR every 1s) so calls play it
+            // passthrough with no live ffmpeg stutter.
+            if (!clip.optimized) {
+                await reply("⏳ Optimizing clip for smooth in-call playback…");
+                clip = await anticall.ensureOptimizedClip() || clip;
             }
 
             await saveSetting("ANTI_CALL", "true");
