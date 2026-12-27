@@ -346,13 +346,34 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
 
     // Generic JSON file in the USER-DB repo (e.g. anticall clips in
     // USER-DATABASE/<bot>/anticall.json, separate from config.json).
+    // IMPORTANT: GitHub's Contents API only inlines file content up to
+    // 1MB. Above that getContent returns size+sha with EMPTY content,
+    // so a multi-MB anticall.json read back as "no clips" and clips
+    // were lost on ephemeral hosts. Large files are read via the raw
+    // media type and written via the Git Data API (blob/tree/commit),
+    // which handles files well past the Contents API limits.
     async getJsonFile(path) {
         try {
             const { data } = await this.octokit.repos.getContent({
                 owner: this.owner, repo: this.repo, path,
             });
-            if (!data || !data.content) return null;
-            return JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
+            if (!data) return null;
+            if (data.content) {
+                return JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
+            }
+            if (!data.size) return null;
+            // >1MB: content not inlined. Fetch raw bytes instead.
+            const raw = await this.octokit.request(
+                "GET /repos/{owner}/{repo}/contents/{path}",
+                {
+                    owner: this.owner, repo: this.repo, path,
+                    headers: { accept: "application/vnd.github.raw+json" },
+                },
+            );
+            const text = Buffer.isBuffer(raw.data)
+                ? raw.data.toString("utf8")
+                : (typeof raw.data === "string" ? raw.data : JSON.stringify(raw.data));
+            return JSON.parse(text);
         } catch (err) {
             if (err.status === 404) return null;
             throw err;
@@ -360,6 +381,11 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
     }
 
     async putJsonFile(path, content, message = "Save file") {
+        const json = JSON.stringify(content);
+        const bytes = Buffer.byteLength(json, "utf8");
+        if (bytes > 900 * 1024) {
+            return this.putLargeFile(path, json, message);
+        }
         let sha;
         try {
             const { data } = await this.octokit.repos.getContent({
@@ -371,10 +397,53 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
         }
         const response = await this.octokit.repos.createOrUpdateFileContents({
             owner: this.owner, repo: this.repo, path, message,
-            content: Buffer.from(JSON.stringify(content)).toString("base64"),
+            content: Buffer.from(json).toString("base64"),
             ...(sha ? { sha } : {}),
         });
         return response.data;
+    }
+
+    // Write a large file through the Git Data API: blob -> tree ->
+    // commit -> move branch ref. Retries once if the branch moved
+    // under us (another config save landing at the same moment).
+    async putLargeFile(path, text, message = "Save file") {
+        const { data: repo } = await this.octokit.repos.get({
+            owner: this.owner, repo: this.repo,
+        });
+        const branch = repo.default_branch || "main";
+        const blob = await this.octokit.git.createBlob({
+            owner: this.owner, repo: this.repo,
+            content: Buffer.from(text, "utf8").toString("base64"),
+            encoding: "base64",
+        });
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const { data: ref } = await this.octokit.git.getRef({
+                owner: this.owner, repo: this.repo, ref: `heads/${branch}`,
+            });
+            const headSha = ref.object.sha;
+            const { data: head } = await this.octokit.git.getCommit({
+                owner: this.owner, repo: this.repo, commit_sha: headSha,
+            });
+            const { data: tree } = await this.octokit.git.createTree({
+                owner: this.owner, repo: this.repo,
+                base_tree: head.tree.sha,
+                tree: [{ path, mode: "100644", type: "blob", sha: blob.data.sha }],
+            });
+            const { data: commit } = await this.octokit.git.createCommit({
+                owner: this.owner, repo: this.repo,
+                message, tree: tree.sha, parents: [headSha],
+            });
+            try {
+                await this.octokit.git.updateRef({
+                    owner: this.owner, repo: this.repo,
+                    ref: `heads/${branch}`, sha: commit.sha,
+                });
+                return { commit, content: { path, sha: blob.data.sha } };
+            } catch (err) {
+                if (attempt === 1) throw err;
+                // Branch moved: rebuild on the new head and retry.
+            }
+        }
     }
 
     async startDB(path, message, user) {

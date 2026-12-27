@@ -550,9 +550,23 @@ async function persistClipsToDb(rootDir, options = {}) {
     }
     try {
         await adapter.write(payload);
-        dbSync = { status: 'saved', at: new Date().toISOString(), bytes: payload.totalBytes, reason: null };
-        log(`[anticall] clips saved to database (${(payload.totalBytes / 1024).toFixed(0)}KB)`);
-        return { saved: true, bytes: payload.totalBytes };
+        // Verify by reading back: a write that cannot be read back
+        // (e.g. GitHub Contents API empty content over 1MB) is NOT
+        // saved, and must never be reported as saved.
+        const back = await adapter.read();
+        const matches = (kind) => !payload[kind]
+            || (back && back[kind] && back[kind].file
+                && back[kind].file.sha256 === payload[kind].file.sha256
+                && back[kind].file.bytes === payload[kind].file.bytes);
+        if (!back || !matches('video') || !matches('audio')) {
+            const reason = 'database write could not be verified by reading it back — clip kept locally only, try anticall video/audio again';
+            dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
+            log('[anticall] database save NOT verified:', reason);
+            return { saved: false, reason };
+        }
+        dbSync = { status: 'saved + verified', at: new Date().toISOString(), bytes: payload.totalBytes, reason: null };
+        log(`[anticall] clips saved to database and verified (${(payload.totalBytes / 1024).toFixed(0)}KB)`);
+        return { saved: true, verified: true, bytes: payload.totalBytes };
     } catch (e) {
         const reason = shortError(e);
         dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
@@ -610,7 +624,15 @@ async function syncClipsWithDb(rootDir, options = {}) {
     try {
         const adapter = options.dbAdapter || defaultDbAdapter();
         if (!adapter) return { action: 'no-db' };
-        const payload = await adapter.read().catch(() => null);
+        // A failed read is not an empty database: never migrate local
+        // clips over a database copy we could not read.
+        let payload;
+        try { payload = await adapter.read(); } catch (e) {
+            const reason = shortError(e);
+            dbSync = { status: 'failed', at: new Date().toISOString(), bytes: 0, reason: `database read failed: ${reason}` };
+            log('[anticall] database read failed, not overwriting:', reason);
+            return { action: 'read-failed', reason };
+        }
         const localVideo = loadClip(rootDir);
         const localAudio = loadAudioClip(rootDir);
         const dbVideoAt = payload?.video?.meta?.savedAt || '';
