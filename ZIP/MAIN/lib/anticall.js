@@ -40,6 +40,13 @@ const CALL_VIDEO = {
     maxHeight: 640,
 };
 const OPTIMIZE_VERSION = 1;
+// First-call cold start: the relay channel gets 15s to open (the
+// dialers default to 10s, tight when the native datachannel stack,
+// DNS/ICE and the relay bind are all cold), a failed dial is retried
+// on the alternate dialer inside the same accept, and the accept
+// window covers both dial attempts plus call setup.
+const RELAY_TIMEOUT_MS = 15000;
+const ACCEPT_TIMEOUT_MS = 40000;
 
 function clipPaths(rootDir) {
     const dir = path.join(rootDir || path.join(__dirname, '..'), CLIP_DIR_NAME);
@@ -355,6 +362,8 @@ function callVideoSize(meta) {
 // last call (offer seen, manager claimed it, accept ok/failed + reason,
 // fallback taken) is recorded here and shown by `anticall status`.
 let lastAttempt = null;
+let voipCallCounter = 0; // incoming offers handled since restart (cold = #1)
+let lastRelay = null; // { dialer, attempts, ms, at } of the last relay dial
 const claimedCalls = new Map(); // callId -> { at, stage }
 
 function maskJid(jid) {
@@ -407,6 +416,10 @@ function formatLastAttempt(attempt = lastAttempt) {
         attempt.isGroup ? 'group' : '',
         attempt.from ? `from ${maskJid(attempt.from)}` : '',
         attempt.dialer ? `dialer ${attempt.dialer}` : '',
+        attempt.attemptNumber ? `call #${attempt.attemptNumber} since restart${attempt.coldStart ? ' (cold)' : ''}` : '',
+        attempt.acceptAttempts > 1 ? `accept tries ${attempt.acceptAttempts}` : '',
+        attempt.acceptMs ? `accept ${(attempt.acceptMs / 1000).toFixed(1)}s` : '',
+        attempt.relayAttempts ? `relay ${attempt.relayDialer || ''} x${attempt.relayAttempts}`.trim() : '',
         when,
     ].filter(Boolean);
     return bits.join(' · ') + (attempt.reason ? `\n⚠️ Reason: ${String(attempt.reason).slice(0, 220)}` : '');
@@ -531,6 +544,102 @@ function installVoipDeps(rootDir, spawnImpl = spawn) {
     });
 }
 
+// Relay dialer with same-call retry. baileys-voip's manager deletes
+// the pending offer when accept() fails, so a failed first dial
+// cannot be retried by calling accept() again — the retry has to
+// happen inside dialRelay, before the engine sees a failure. Each
+// attempt gets proxy events: onClose from a failed attempt is
+// swallowed (the engine must not think the channel closed), onClose
+// after a successful open is forwarded, including one that raced
+// the open. Attempts alternate dialers (datachannel <-> UDP), which
+// also covers relays that refuse one transport on a cold bind.
+function createRetryingDialer(dialers, options = {}) {
+    const log = options.log || console.log;
+    return async (endpoint, events) => {
+        const started = Date.now();
+        let lastError;
+        for (let i = 0; i < dialers.length; i++) {
+            const { name, dial } = dialers[i];
+            let opened = false;
+            const bufferedClose = [];
+            const proxy = {
+                onPacket: (packet) => events.onPacket(packet),
+                onClose: (reason) => {
+                    if (opened) events.onClose(reason);
+                    else bufferedClose.push(reason);
+                },
+            };
+            try {
+                const channel = await dial(endpoint, proxy);
+                opened = true;
+                lastRelay = { dialer: name, attempts: i + 1, ms: Date.now() - started, at: Date.now() };
+                if (i > 0) log(`[anticall] relay connected on retry ${i + 1} via ${name} (${lastRelay.ms}ms)`);
+                if (options.onRelay) { try { options.onRelay(lastRelay); } catch (_) {} }
+                for (const reason of bufferedClose) events.onClose(reason);
+                return channel;
+            } catch (e) {
+                lastError = e;
+                log(`[anticall] relay dial ${i + 1}/${dialers.length} via ${name} failed: ${shortError(e)}`
+                    + (i + 1 < dialers.length ? ' — retrying inside the same call' : ''));
+                if (i + 1 < dialers.length) {
+                    await new Promise((r) => setTimeout(r, options.retryDelayMs ?? 300));
+                }
+            }
+        }
+        lastRelay = { dialer: dialers[dialers.length - 1]?.name, attempts: dialers.length, ms: Date.now() - started, at: Date.now(), failed: true };
+        throw lastError;
+    };
+}
+
+function lastRelayInfo() { return lastRelay; }
+
+// Warm the native libdatachannel stack once at startup/enable: the
+// first PeerConnection in a fresh process pays native init + ICE
+// agent setup, which used to land inside the first call's relay
+// timeout. Creating and closing one throwaway peer moves that cost
+// to boot. Best-effort: failure only logs.
+async function warmDatachannel(native, log = console.log) {
+    if (!native || typeof native.PeerConnection !== 'function') return false;
+    try {
+        const pc = new native.PeerConnection('prince-anticall-warmup',
+            { iceServers: [], disableAutoNegotiation: true });
+        try {
+            pc.createDataChannel('pre-negotiated', { negotiated: true, id: 0, maxRetransmits: 0 });
+        } catch (_) {}
+        try { pc.close(); } catch (_) {}
+        return true;
+    } catch (e) {
+        log('[anticall] datachannel warmup failed:', shortError(e));
+        return false;
+    }
+}
+
+// Pre-warm the clip before claiming ready: finish the one-time
+// transcode (bounded, so a long clip cannot block readiness forever;
+// it keeps running in the background) and read the passthrough files
+// into the page cache so the first call does not pay disk + encode.
+async function prewarmClip(rootDir, options = {}) {
+    const log = options.log || console.log;
+    try {
+        const optimize = options.optimizeClip || ensureOptimizedClip;
+        const clip = await Promise.race([
+            Promise.resolve().then(() => optimize(rootDir, { log })),
+            new Promise((resolve) => {
+                const t = setTimeout(() => resolve((options.loadClip || loadClip)(rootDir)),
+                    options.prewarmTimeoutMs ?? 60000);
+                if (t.unref) t.unref();
+            }),
+        ]);
+        for (const file of [clip?.h264Path, clip?.pcmPath]) {
+            if (file) { try { fs.readFileSync(file); } catch (_) {} }
+        }
+        return { hasClip: !!clip, clipOptimized: !!clip?.optimized };
+    } catch (e) {
+        log('[anticall] clip prewarm failed:', shortError(e));
+        return { hasClip: false, clipOptimized: false };
+    }
+}
+
 // Create the call manager for this socket if baileys-voip can load.
 // Async: ESM import + the WASM engine's own ready promise are awaited,
 // so "active" is only claimed when the engine really started.
@@ -556,24 +665,42 @@ async function ensureVoip(conn, config, options = {}) {
                 const ff = findFfmpeg();
                 if (ff !== 'ffmpeg') process.env.FFMPEG_PATH = ff;
             }
-            // Native relay dialer if it loads; otherwise the pure-UDP
-            // dialer (also what Android-identity sessions need, since
-            // their relays carry no auth_token for the data channel).
-            let managerOptions;
-            let dialer = 'node-datachannel';
+            // Relay dialers, primary first, alternate as same-call
+            // retry (see createRetryingDialer). Native datachannel
+            // is primary unless it cannot load or UDP is forced
+            // (Android-identity relays carry no auth_token for the
+            // data channel); UDP is the alternate either way.
+            const relayOpts = { timeoutMs: options.relayTimeoutMs || RELAY_TIMEOUT_MS };
+            let native = null;
+            let nativeError = null;
             try {
-                await (options.loadDatachannel || (() => import('node-datachannel')))();
+                native = await (options.loadDatachannel || (() => import('node-datachannel')))();
             } catch (e) {
-                if (typeof voip.createUdpDialer !== 'function') throw e;
-                managerOptions = { dialRelay: voip.createUdpDialer() };
-                dialer = 'udp (node-datachannel unavailable)';
-                log(`[anticall] node-datachannel unavailable (${shortError(e)}), using UDP relay dialer`);
+                nativeError = e;
             }
-            if ((options.forceUdp || String(process.env.ANTICALL_DIALER || '').toLowerCase() === 'udp')
-                && typeof voip.createUdpDialer === 'function') {
-                managerOptions = { dialRelay: voip.createUdpDialer() };
-                dialer = 'udp (ANTICALL_DIALER=udp)';
-            }
+            const forceUdp = options.forceUdp
+                || String(process.env.ANTICALL_DIALER || '').toLowerCase() === 'udp';
+            const nodeDialer = native && typeof voip.createNodeDatachannelDialer === 'function'
+                ? { name: 'node-datachannel', dial: voip.createNodeDatachannelDialer(relayOpts) }
+                : null;
+            const udpDialer = typeof voip.createUdpDialer === 'function'
+                ? { name: 'udp', dial: voip.createUdpDialer(relayOpts) }
+                : null;
+            if (!native && !udpDialer) throw nativeError || new Error('no relay dialer available');
+            if (!native) log(`[anticall] node-datachannel unavailable (${shortError(nativeError)}), using UDP relay dialer`);
+            const dialers = (forceUdp || !nodeDialer)
+                ? [udpDialer, nodeDialer].filter(Boolean)
+                : [nodeDialer, udpDialer].filter(Boolean);
+            let dialer = dialers[0]?.name || 'node-datachannel';
+            if (dialer === 'udp' && forceUdp) dialer = 'udp (ANTICALL_DIALER=udp)';
+            else if (dialer === 'udp' && !native) dialer = 'udp (node-datachannel unavailable)';
+            const managerOptions = dialers.length
+                ? { dialRelay: createRetryingDialer(dialers, { log }) }
+                : undefined;
+            // Pre-warm the native stack now, not inside call #1.
+            const nativeWarmed = native
+                ? await (options.warmDatachannel || warmDatachannel)(native, log)
+                : false;
             const shimmed = shimSocketForVoip(conn, log);
             if (shimmed.length) log(`[anticall] shimmed socket for voip: ${shimmed.join(', ')}`);
             const manager = voip.createCallManager(conn, managerOptions);
@@ -590,7 +717,7 @@ async function ensureVoip(conn, config, options = {}) {
             });
             manager.on('incoming', (offer) => {
                 markClaimed(offer.id, 'claimed-by-voip');
-                handleVoipIncoming(offer, config, { ...options, voip, conn, dialer })
+                handleVoipIncoming(offer, config, { ...options, voip, conn, dialer, warmed: true })
                     .then(async (result) => {
                         // Relay/dialer failures (e.g. Android-identity
                         // relays with no auth_token for the data
@@ -622,13 +749,22 @@ async function ensureVoip(conn, config, options = {}) {
                     }),
                 ]);
             }
-            const state = { active: true, manager, voip, dialer, shimmed };
+            // WASM engine is up (ready awaited above). Finish the
+            // clip transcode + page-cache warm before claiming
+            // ready, so call #1 after restart/enable is passthrough
+            // instead of paying encode/disk inside the call.
+            const warmStarted = Date.now();
+            const clipWarm = await prewarmClip(options.rootDir, { ...options, log });
+            const warmed = {
+                wasm: true,
+                native: nativeWarmed,
+                clipOptimized: clipWarm.clipOptimized,
+                ms: Date.now() - warmStarted,
+            };
+            const state = { active: true, manager, voip, dialer, shimmed, warmed, readyAt: new Date().toISOString() };
             voipStateByConn.set(conn, state);
-            log(`[anticall] baileys-voip call manager active (dialer: ${dialer})`);
-            // Existing clip from before the optimize profile existed:
-            // transcode it now in the background so the first call
-            // after update/restart is already passthrough.
-            ensureOptimizedClip(options.rootDir, { log }).catch(() => {});
+            log(`[anticall] baileys-voip call manager active (dialer: ${dialer}, warmed: wasm`
+                + `${nativeWarmed ? '+native' : ''}${clipWarm.clipOptimized ? '+clip' : ''} in ${warmed.ms}ms)`);
             return state;
         } catch (e) {
             const state = { active: false, reason: `baileys-voip failed to start: ${shortError(e)}` };
@@ -672,9 +808,11 @@ async function handleVoipIncoming(offer, config, options = {}) {
     const voip = options.voip;
     const log = options.log || console.log;
     const clip = (options.loadClip || loadClip)(options.rootDir);
+    const attemptNumber = ++voipCallCounter;
     const base = {
         id: offer.id, from: offer.from || offer.caller,
         isVideo: !!offer.isVideo, isGroup: !!offer.isGroup, dialer: options.dialer,
+        attemptNumber, coldStart: attemptNumber === 1,
     };
     recordAttempt({ ...base, stage: 'incoming-seen' });
     log(`[anticall] incoming ${base.isVideo ? 'video' : 'audio'}${base.isGroup ? ' group' : ''} call from ${maskJid(base.from)}`);
@@ -691,29 +829,55 @@ async function handleVoipIncoming(offer, config, options = {}) {
         return { action: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored', reason };
     }
     let call;
+    const acceptStarted = Date.now();
+    let acceptAttempts = 0;
     try {
-        recordAttempt({ ...base, stage: 'accepting' });
-        const acceptPromise = offer.accept({ video: true, fps: CALL_VIDEO.fps });
-        let timedOut = false;
-        call = await Promise.race([
-            acceptPromise,
-            new Promise((_, reject) => {
-                const t = setTimeout(() => {
-                    timedOut = true;
-                    reject(new Error('accept timed out after 25s (call setup never completed)'));
-                }, options.acceptTimeoutMs || 25000);
-                if (t.unref) t.unref();
-            }),
-        ]).catch((e) => {
-            // If accept lands after the timeout, hang it up so the
-            // caller is not left in a silent answered call.
-            if (timedOut) acceptPromise.then((late) => { try { late.hangup(); } catch (_) {} }).catch(() => {});
-            throw e;
-        });
+        // Accept, with one same-call retry on transient/cold
+        // failures. The relay dial already retries internally
+        // (createRetryingDialer); this covers setup failures that
+        // surface from accept itself. If the manager consumed the
+        // offer, the retry throws "not ringing" and the original
+        // reason is kept.
+        for (;;) {
+            acceptAttempts += 1;
+            try {
+                recordAttempt({ ...base, stage: 'accepting', acceptAttempts });
+                const acceptPromise = offer.accept({ video: true, fps: CALL_VIDEO.fps });
+                let timedOut = false;
+                call = await Promise.race([
+                    acceptPromise,
+                    new Promise((_, reject) => {
+                        const t = setTimeout(() => {
+                            timedOut = true;
+                            reject(new Error(`accept timed out after ${Math.round((options.acceptTimeoutMs || ACCEPT_TIMEOUT_MS) / 1000)}s (call setup never completed)`));
+                        }, options.acceptTimeoutMs || ACCEPT_TIMEOUT_MS);
+                        if (t.unref) t.unref();
+                    }),
+                ]).catch((e) => {
+                    // If accept lands after the timeout, hang it up so the
+                    // caller is not left in a silent answered call.
+                    if (timedOut) acceptPromise.then((late) => { try { late.hangup(); } catch (_) {} }).catch(() => {});
+                    throw e;
+                });
+                break;
+            } catch (e) {
+                const reason = shortError(e);
+                const transient = /relay|dial|datachannel|auth_token|dtls|sctp|timed out|timeout|not connected|connection|closed|reset|unavailable/i.test(reason)
+                    && !/not ringing|voice call/i.test(reason);
+                if (acceptAttempts >= 2 || !transient) throw e;
+                log(`[anticall] accept attempt ${acceptAttempts} failed (${reason}) — retrying once inside the same call`);
+                recordAttempt({ ...base, stage: 'accept-retry', acceptAttempts, reason });
+                await new Promise((r) => setTimeout(r, options.acceptRetryDelayMs ?? 1000));
+            }
+        }
     } catch (e) {
         const reason = shortError(e);
         log('[anticall] accept failed:', reason);
-        recordAttempt({ ...base, stage: 'accept-failed', reason });
+        recordAttempt({
+            ...base, stage: 'accept-failed', reason, acceptAttempts,
+            acceptMs: Date.now() - acceptStarted,
+            relayDialer: lastRelay?.dialer, relayAttempts: lastRelay?.attempts,
+        });
         // Fallback so the caller still gets the clip: reject (best
         // effort — the engine may already have consumed the offer)
         // and send the saved clip as a video message.
@@ -726,10 +890,15 @@ async function handleVoipIncoming(offer, config, options = {}) {
                 caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
             }).catch(() => {});
         }
-        return { action: 'accept-failed', reason };
+        return { action: 'accept-failed', reason, attemptNumber, coldStart: base.coldStart, acceptAttempts };
     }
-    recordAttempt({ ...base, stage: 'answered' });
-    log('[anticall] call answered, playing clip inside the call');
+    recordAttempt({
+        ...base, stage: 'answered', acceptAttempts,
+        acceptMs: Date.now() - acceptStarted,
+        relayDialer: lastRelay?.dialer, relayAttempts: lastRelay?.attempts,
+    });
+    log(`[anticall] call answered (call #${attemptNumber}${base.coldStart ? ', cold' : ''}, `
+        + `accept ${((Date.now() - acceptStarted) / 1000).toFixed(1)}s), playing clip inside the call`);
     if (typeof call.on === 'function') {
         call.on('stateChange', (from, to) => {
             const status = to?.status || to;
@@ -778,7 +947,7 @@ async function handleVoipIncoming(offer, config, options = {}) {
     const hangupMs = Math.max(5000, (clip.seconds || 30) * 1000 + 2000);
     const timer = setTimeout(() => { try { call.hangup(); } catch (_) {} }, hangupMs);
     if (timer.unref) timer.unref();
-    return { action: 'answered-video', size };
+    return { action: 'answered-video', size, attemptNumber, coldStart: base.coldStart, acceptAttempts };
 }
 
 // ── Fallback: reject + send clip ─────────────────────────────────────
@@ -825,5 +994,7 @@ module.exports = {
     isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,
     shimSocketForVoip, recordAttempt, lastCallAttempt, formatLastAttempt,
+    createRetryingDialer, warmDatachannel, prewarmClip, lastRelayInfo,
+    RELAY_TIMEOUT_MS, ACCEPT_TIMEOUT_MS,
     markClaimed, isClaimed, waitForClaim, maskJid,
 };

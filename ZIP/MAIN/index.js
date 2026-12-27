@@ -3589,8 +3589,13 @@ startAnticallVoip();
 // until the owner re-runs the anticall video command.
 conn.ev.on('connection.update', ({ connection }) => {
     if (connection !== 'open') return;
+    // Rechecks cover slow DB config loads: if none of these ran
+    // after ANTI_CALL_VIDEO became true, the first call would hit
+    // a bot with no VoIP manager and fail cold.
     setTimeout(startAnticallVoip, 5000);
     setTimeout(startAnticallVoip, 20000);
+    setTimeout(startAnticallVoip, 60000);
+    setTimeout(startAnticallVoip, 120000);
 });
 conn.ev.on('call', async (calls) => {
     try {
@@ -3613,8 +3618,18 @@ conn.ev.on('call', async (calls) => {
             // and record why, for `anticall status`.
             const videoMode = String(config.ANTI_CALL).toLowerCase() === 'true'
                 && String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true';
+            if (videoMode && !anticall.voipActive(conn)) {
+                // First call after restart/reconnect may arrive
+                // before the manager started (config loaded late):
+                // start it now instead of rejecting cold.
+                startAnticallVoip();
+            }
             if (videoMode && (anticall.voipActive(conn) || anticall.voipState(conn).pending)) {
-                const claimed = await anticall.waitForClaim(call.id, 6000);
+                // Cold manager (WASM/install/clip warmup still
+                // running) gets a longer claim window; an active
+                // manager claims in well under 6s.
+                const claimed = await anticall.waitForClaim(call.id,
+                    anticall.voipActive(conn) ? 6000 : 20000);
                 if (claimed) continue; // manager owns it: answering/rejecting
                 console.log('[anticall] voip manager never claimed the offer, falling back to reject + clip');
                 const result = await anticall.handleCallEvent(conn, call, config, {
