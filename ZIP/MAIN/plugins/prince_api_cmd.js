@@ -399,17 +399,24 @@ cmd({
     react: "💻",
     desc: "IDE lyrics video: song lyrics typed as code, synced to the music",
     category: "convert",
-    use: "idelyrics <song> | <artist>",
+    use: "idelyrics [pro|typing|autocomplete|error|python] <song> | <artist>",
     filename: __filename
 }, async (conn, mek, m, { from, q, reply }) => {
     try {
-        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nArtist is optional. Add seconds for length:\nidelyrics 30 Shape of You | Ed Sheeran");
+        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nStyles (pro is default, smooth + attractive):\nidelyrics pro Shape of You | Ed Sheeran\nidelyrics python Shape of You | Ed Sheeran\nStyles: pro, typing, autocomplete, error, python\n\nArtist is optional. Add seconds for length:\nidelyrics 30 Shape of You | Ed Sheeran");
         let duration = 60;
+        let style = "pro";
         let query = q.trim();
-        const lead = query.match(/^(\d{1,3})\s*s?\s+(.+)$/is);
-        if (lead && parseInt(lead[1], 10) >= 15 && parseInt(lead[1], 10) <= 120) {
-            duration = parseInt(lead[1], 10);
-            query = lead[2].trim();
+        // Accept style and/or seconds in any order before the song name.
+        for (let n = 0; n < 2; n++) {
+            const styleLead = query.match(/^(?:style=)?(pro|typing|autocomplete|error|python)\s+(.+)$/is);
+            if (styleLead) { style = styleLead[1].toLowerCase(); query = styleLead[2].trim(); continue; }
+            const lead = query.match(/^(\d{1,3})\s*s?\s+(.+)$/is);
+            if (lead && parseInt(lead[1], 10) >= 15 && parseInt(lead[1], 10) <= 120) {
+                duration = parseInt(lead[1], 10);
+                query = lead[2].trim(); continue;
+            }
+            break;
         }
         const [titlePart, artistPart] = query.split("|").map((part) => part.trim());
         if (!titlePart) return reply("💻 Give me a song name.\nExample: idelyrics Shape of You | Ed Sheeran");
@@ -419,6 +426,7 @@ cmd({
             title: titlePart,
             artist: artistPart || undefined,
             duration,
+            style,
         }, GEN_TIMEOUT);
         const videoUrl = result?.video_url || result?.url;
         if (!videoUrl) throw new Error("API returned no video");
