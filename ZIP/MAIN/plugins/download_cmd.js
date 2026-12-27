@@ -1426,6 +1426,13 @@ cmd({
             if (!isOwners) return await reply("❌ Only the owner can change Auto Download.");
             return await handleAutoAlldlToggle(m, from, reply, parsedAuto, prefix || '', remoteJidAlt || mek?.key?.remoteJidAlt);
         }
+        // `alldl` alone / `alldl help` / no link: show how it works.
+        const hasLink = autoAlldl.extractSupportedLink(q) || /https?:\/\/\S+/i.test(String(q || ''));
+        if (!hasLink) {
+            const altChatId = remoteJidAlt || mek?.key?.remoteJidAlt;
+            const autoOn = autoAlldl.isAutoAlldlEnabled(config, from, altChatId);
+            return await reply(autoAlldl.alldlUsage(prefix || '', autoOn));
+        }
         await sendAllInOne(conn, m, mek, from, reply, q);
     } catch (e) {
         console.error(e);

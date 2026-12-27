@@ -131,6 +131,37 @@ function parseAutoAlldlArgs(q) {
     return { action: 'usage' };
 }
 
+// Short usage shown when `alldl` is sent alone (or with no link /
+// `help`), so users see how it works without guessing. `prefix` is the
+// bot's current prefix ('' in none mode, '.' etc. otherwise).
+function alldlUsage(prefix, autoOn) {
+    const p = String(prefix || '');
+    return [
+        '🛰️ *ALLDL — All-in-One Download*',
+        'Download video/audio from a social link.',
+        '',
+        '*How to use*',
+        `${p}alldl <link>`,
+        'Example:',
+        `${p}alldl https://vt.tiktok.com/ZStNakDo8/`,
+        '',
+        '*Auto download (this chat only)*',
+        `${p}alldl auto on — enable here`,
+        `${p}alldl auto off — disable here`,
+        `${p}alldl auto status — check`,
+        `Status here: ${autoOn ? 'ON ✅' : 'OFF'}`,
+        'When ON, a link sent alone here',
+        'downloads automatically, no command.',
+        'Owner only. Other chats are not affected.',
+        '',
+        '*Supported*',
+        'TikTok · YouTube · Instagram',
+        'Facebook · X · Reddit · Pinterest',
+        'Snapchat · Threads · Vimeo',
+        'Twitch · SoundCloud + more',
+    ].join('\n');
+}
+
 // Dedupe: same link in same chat only auto-downloads once per window,
 // so a link pasted twice (or echoed by another bot) does not spam.
 function createAutoAlldlDedupe(windowMs = 10 * 60 * 1000, maxEntries = 500) {
@@ -163,5 +194,6 @@ module.exports = {
     isBotSentMessage,
     autoAlldlPatch,
     parseAutoAlldlArgs,
+    alldlUsage,
     createAutoAlldlDedupe,
 };
