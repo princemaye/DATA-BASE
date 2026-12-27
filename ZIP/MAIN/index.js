@@ -82,6 +82,7 @@ const publicChatbotLastReply = new Map();
 const l = console.log;
 const { cmd, commands } = require('./command');
 const { parseCommand, displayPrefix } = require('./lib/prefix');
+const autoAlldl = require('./lib/auto-alldl');
 
 const SESSION_NAME = config.SESSION_NAME || 'ymd_session'
 const sessionFolder = path.join(__dirname, SESSION_NAME);
@@ -2797,7 +2798,8 @@ const publicChatbotWorkTypeOk = !(config?.WORK_TYPE === 'private' && !isOwners)
     && !(config?.WORK_TYPE === 'only_group' && !isGroup && !isOwners)
     && !(config?.WORK_TYPE === 'inbox' && isGroup && !isOwners);
 const publicChatbotText = String(body || '').replace(/@\d{5,}/g, '').trim();
-if (config?.AI_MODE === 'true' && !isMe && !isCmd && publicChatbotWorkTypeOk
+const autoAlldlWillHandle = autoAlldl.isAutoAlldlEnabled(config, from) && Boolean(autoAlldl.extractSupportedLink(body));
+if (config?.AI_MODE === 'true' && !isMe && !isCmd && !autoAlldlWillHandle && publicChatbotWorkTypeOk
     && publicChatbotText.length >= 2 && publicChatbotText.length <= 1000
     && !/^\d+(\.\d+)?$/.test(publicChatbotText)
     && (isPrivate || publicChatbotMentioned || publicChatbotNameTrigger)) {
@@ -3398,6 +3400,8 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                         l,
                         isDev,
                         isOwners,
+                        isBanUser,
+                        isSudoGroup,
                         userName,
                         repoName,
                         botLid,

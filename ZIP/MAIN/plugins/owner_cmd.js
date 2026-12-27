@@ -818,6 +818,12 @@ cmd(
                     desc: "Bot response language",
                 },
                 {
+                    key: "AUTO_ALLDL_GLOBAL",
+                    name: "Auto Download",
+                    type: "boolean",
+                    desc: "Auto-download social links sent without a command, all chats (alldl auto on = one chat)",
+                },
+                {
                     key: "AI_MODE",
                     name: "Chat Bot Mode",
                     type: "boolean",
@@ -859,7 +865,7 @@ cmd(
                 AUTO_REACT_STATUS: "❤️", AUTO_VOICE: "🎙️", AUTO_STICKER: "🏷️",
                 AUTO_REPLY: "💬", AUTO_RECORDING: "⏺️", AUTO_TYPING: "⌨️",
                 ALLWAYS_ONLINE: "🟢", WORK_TYPE: "🌐", LANG: "🗣️",
-                AI_MODE: "🧠", OWNER_REACT: "👑", XVIDEO_DL: "🔞",
+                AI_MODE: "🧠", AUTO_ALLDL_GLOBAL: "🛰️", OWNER_REACT: "👑", XVIDEO_DL: "🔞",
                 MOVIE_DL: "🎬", ANTI_DELETE_WORK: "♻️",
             };
             let info = header;

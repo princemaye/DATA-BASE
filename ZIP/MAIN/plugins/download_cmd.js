@@ -14,6 +14,10 @@ const { File } = require('megajs');
 const axios = require('axios'); 
 const { getKeithApiBase } = require('../lib/keithApiBase');
 const { PRINCE_API_KEY } = require('../lib/prince-api');
+const autoAlldl = require('../lib/auto-alldl');
+const DBM = require('../lib/user-db');
+const dbData = require('../lib/config');
+const ymd_db = new DBM(dbData.TOKEN, dbData.USER_NAME, dbData.REPO_NAME);
 // Downloader integration adapted from the code supplied by KermHackTools (GitHub: Kgtech-cmr).
 const KERM_API_URL = 'https://kerm-api.vercel.app';
 const KERM_API_KEY = process.env.KERM_API_KEY || 'kerm_bIRDZaw4V-bXg-adu_f8v7Cz';
@@ -178,7 +182,6 @@ async function downloadYoutubeFromPrinceApi(url, kind, quality) {
 }
 
 const mime = require('mime-types');
-let dbData = require("../lib/config");
 
 const PIXABAY_API_KEY = '41400543-cbba021cd3b6a727f4d9f07ea';
 const PIXABAY_API_URL = 'https://pixabay.com/api/';
@@ -679,7 +682,7 @@ cmd({
                     await sendStreamed(conn, from, documentPayload(second.stream, safeTitle), mek);
                 } catch (docError) {
                     console.log(docError);
-                    await reply("⚠️ Video sent, but the document copy failed.", "⚠️");
+                    if (!silent) await reply("⚠️ Video sent, but the document copy failed.", "⚠️");
                 }
                 await m.react("✅");
             }
@@ -1341,7 +1344,7 @@ function createAllMediaOpener(sourceUrl, initialDownloadUrl) {
     };
 }
 
-async function sendAllInOne(conn, m, mek, from, reply, rawUrl) {
+async function sendAllInOne(conn, m, mek, from, reply, rawUrl, { silent = false } = {}) {
     const url = String(rawUrl || '').match(/https?:\/\/\S+/)?.[0];
     if (!url) return await reply(needUrl, "🌐");
     await m.react("⏳");
@@ -1376,25 +1379,86 @@ async function sendAllInOne(conn, m, mek, from, reply, rawUrl) {
         }
     } else {
         await sendStreamed(conn, from, { document: { stream: first.stream }, fileName: `${title}.${ext}`, mimetype, caption }, mek);
-        if (large) await reply("📄 Sent as document only (large file).", "📄");
+        if (large && !silent) await reply("📄 Sent as document only (large file).", "📄");
     }
     await m.react("✅");
+}
+
+// `alldl auto on/off` (this chat), `alldl auto all on/off` (every
+// chat), `alldl auto status`. Owner only; persisted in the bot DB.
+async function handleAutoAlldlToggle(m, from, reply, parsed, prefix) {
+    const usage = `🛰️ *Auto Download*\n` +
+        `${prefix}alldl auto on — this chat\n` +
+        `${prefix}alldl auto off — this chat\n` +
+        `${prefix}alldl auto all on — all chats\n` +
+        `${prefix}alldl auto status`;
+    if (parsed.action === 'usage') return await reply(usage);
+    if (parsed.action === 'status') {
+        const here = autoAlldl.isAutoAlldlEnabled(config, from);
+        const global = String(config.AUTO_ALLDL_GLOBAL).toLowerCase() === 'true';
+        return await reply(
+            `🛰️ *Auto Download:* ${here ? 'ON ✅' : 'OFF'} (this chat)\n` +
+            `🌐 *All chats:* ${global ? 'ON ✅' : 'OFF'}\n` +
+            `Social links sent without a command ${here ? 'will download automatically.' : 'will not auto-download here.'}\n\n${usage}`
+        );
+    }
+    const patch = autoAlldl.autoAlldlPatch(config, from, parsed.scope, parsed.turnOn);
+    for (const [key, value] of Object.entries(patch)) {
+        await ymd_db.input(dbData.tableName, key, value);
+        if (config[key] !== value) throw new Error('Could not save the auto-download setting, try again.');
+    }
+    await m.react('✅');
+    const where = parsed.scope === 'global' ? 'all chats' : 'this chat';
+    return await reply(parsed.turnOn
+        ? `✅ *Auto Download ON* (${where}) — social links sent without a command will download automatically.`
+        : `✅ *Auto Download OFF* (${where}) — links will not auto-download${parsed.scope === 'chat' ? ' here' : ''}. Use alldl <link> manually.`);
 }
 
 cmd({
     pattern: "allinone",
     alias: ["alldl", "aio", "alldown"],
     react: "🛰️",
-    desc: "Download from almost any social link",
+    desc: "Download from almost any social link (alldl auto on = auto-download links)",
     category: "download",
-    use: "alldl <url>",
+    use: "alldl <url> | alldl auto on/off",
     filename: __filename
-}, async (conn, m, mek, { from, q, reply }) => {
+}, async (conn, m, mek, { from, q, reply, isOwners, prefix }) => {
     try {
+        const parsedAuto = autoAlldl.parseAutoAlldlArgs(q);
+        if (parsedAuto) {
+            if (!isOwners) return await reply("❌ Only the owner can change Auto Download.");
+            return await handleAutoAlldlToggle(m, from, reply, parsedAuto, prefix || '');
+        }
         await sendAllInOne(conn, m, mek, from, reply, q);
     } catch (e) {
         console.error(e);
         await reply(`❌ ${e?.message || errorMg}`, "❌");
+    }
+});
+
+// Auto mode: a supported social link sent WITHOUT a command downloads
+// itself in chats where the owner enabled it. Silent on anything else:
+// unsupported/private/failed links get no message, only a ❌ reaction.
+const autoAlldlDedupe = autoAlldl.createAutoAlldlDedupe();
+cmd({
+    on: "body",
+    dontAddCommandList: true,
+    filename: __filename
+}, async (conn, mek, m, { from, body, isCmd, isMe, isOwners, isGroup, isSudoGroup, isBanUser, reply }) => {
+    try {
+        if (isCmd || isMe || isBanUser || mek?.key?.fromMe) return;
+        if (!autoAlldl.isAutoAlldlEnabled(config, from)) return;
+        // Respect Work Mode like commands do.
+        if (config?.WORK_TYPE === 'private' && !isOwners && !isSudoGroup) return;
+        if (config?.WORK_TYPE === 'only_group' && !isGroup && !isOwners) return;
+        if (config?.WORK_TYPE === 'inbox' && isGroup && !isOwners && !isSudoGroup) return;
+        const url = autoAlldl.extractSupportedLink(body);
+        if (!url) return;
+        if (autoAlldlDedupe.checkAndMark(from, url)) return;
+        await sendAllInOne(conn, m, mek, from, async () => {}, url, { silent: true });
+    } catch (e) {
+        console.log('[auto-alldl]', e?.message || e);
+        try { await m.react('❌'); } catch (_) {}
     }
 });
 
