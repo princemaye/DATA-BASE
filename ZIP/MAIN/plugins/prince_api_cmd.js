@@ -390,6 +390,54 @@ cmd({
     }
 });
 
+
+// ============================= IDE LYRICS =============================
+// Song name -> lyrics typed as code in a dark IDE video, synced to music.
+cmd({
+    pattern: "idelyrics",
+    alias: ["idelyric", "codelyrics", "lyricscode"],
+    react: "💻",
+    desc: "IDE lyrics video: song lyrics typed as code, synced to the music",
+    category: "convert",
+    use: "idelyrics <song> | <artist>",
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nArtist is optional. Add seconds for length:\nidelyrics 30 Shape of You | Ed Sheeran");
+        let duration = 60;
+        let query = q.trim();
+        const lead = query.match(/^(\d{1,3})\s*s?\s+(.+)$/is);
+        if (lead && parseInt(lead[1], 10) >= 15 && parseInt(lead[1], 10) <= 120) {
+            duration = parseInt(lead[1], 10);
+            query = lead[2].trim();
+        }
+        const [titlePart, artistPart] = query.split("|").map((part) => part.trim());
+        if (!titlePart) return reply("💻 Give me a song name.\nExample: idelyrics Shape of You | Ed Sheeran");
+        await reply(`💻 Making your IDE lyrics video for *${titlePart}*... takes a minute, please wait.`);
+        await m.react("⏳");
+        const result = await princeApi("/tools/ide-lyrics", {
+            title: titlePart,
+            artist: artistPart || undefined,
+            duration,
+        }, GEN_TIMEOUT);
+        const videoUrl = result?.video_url || result?.url;
+        if (!videoUrl) throw new Error("API returned no video");
+        await m.react("✅");
+        const caption = `💻 *${result.title || titlePart}*${result.artist ? ` — ${result.artist}` : ""} (${Math.round(result.duration || duration)}s)\n> ${config.FOOTER}`;
+        await conn.sendMessage(from, { video: { url: videoUrl }, caption }, { quoted: mek });
+        const fileName = `${(result.title || titlePart).replace(/[^\w -]/g, "").trim() || "ide-lyrics"}-ide-lyrics.mp4`;
+        return conn.sendMessage(from, {
+            document: { url: videoUrl },
+            mimetype: "video/mp4",
+            fileName,
+        }, { quoted: mek });
+    } catch (e) {
+        console.error("idelyrics error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
 // ============================= NEWS / OCR / VOICES =============================
 const NEWS_CATEGORIES = ["world", "africa", "technology", "football", "sports",
     "business", "entertainment", "health", "science", "politics"];
