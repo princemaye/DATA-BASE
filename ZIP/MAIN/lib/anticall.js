@@ -261,6 +261,40 @@ function shimSocketForVoip(conn, log = console.log) {
             log(`[anticall] voip unexpected error${where ? ` (${where})` : ''}:`, err?.message || err);
         shimmed.push('onUnexpectedError');
     }
+    // baileys-voip's WASM engine hands the host plain Uint8Arrays:
+    // host.decrypt(jid, type, ciphertext) forwards them straight to
+    // signalRepository.decryptMessage, and keithbaileys' libsignal
+    // SessionCipher demands a Buffer — live failure was
+    // "callKey decrypt failed: Expected Buffer instead of: Uint8Array",
+    // so the call key never decrypted and the call terminated.
+    // Wrap decrypt/encrypt to convert bytes to Buffer in both
+    // directions (idempotent for the rest of the bot, which already
+    // passes Buffers). Marked so reconnects don't stack wrappers.
+    const repo = conn.signalRepository;
+    if (repo && !repo.__princeVoipBufferWrap) {
+        const toBuffer = (v) =>
+            v == null || Buffer.isBuffer(v) ? v
+            : ArrayBuffer.isView(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+            : v instanceof ArrayBuffer ? Buffer.from(v)
+            : v;
+        if (typeof repo.decryptMessage === 'function') {
+            const origDecrypt = repo.decryptMessage.bind(repo);
+            repo.decryptMessage = async (args) =>
+                toBuffer(await origDecrypt({ ...args, ciphertext: toBuffer(args?.ciphertext) }));
+            shimmed.push('signalRepository.decryptMessage(Buffer)');
+        }
+        if (typeof repo.encryptMessage === 'function') {
+            const origEncrypt = repo.encryptMessage.bind(repo);
+            repo.encryptMessage = async (args) => {
+                const out = await origEncrypt({ ...args, data: toBuffer(args?.data) });
+                return out && typeof out === 'object'
+                    ? { ...out, ciphertext: toBuffer(out.ciphertext) }
+                    : out;
+            };
+            shimmed.push('signalRepository.encryptMessage(Buffer)');
+        }
+        try { repo.__princeVoipBufferWrap = true; } catch {}
+    }
     return shimmed;
 }
 
