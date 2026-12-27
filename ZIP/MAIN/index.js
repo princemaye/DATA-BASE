@@ -3574,12 +3574,13 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 // Otherwise: reject + send the saved clip (video mode) or a notice.
 const anticall = require('./lib/anticall');
 const startAnticallVoip = () => {
-    if (String(config.ANTI_CALL_VIDEO).toLowerCase() !== 'true') return;
+    if (String(config.ANTI_CALL_VIDEO).toLowerCase() !== 'true'
+        && String(config.ANTI_CALL_AUDIO).toLowerCase() !== 'true') return;
     if (anticall.voipActive(conn)) return;
     // Background: installs the optional VoIP stack if a redeploy wiped
     // node_modules; calls fall back to reject+clip until it is ready.
     anticall.ensureVoipWithInstall(conn, config)
-        .then((voip) => console.log(`[anticall] video mode on, in-call playback ${voip.active ? `ready (dialer: ${voip.dialer})` : 'unavailable: ' + voip.reason}`))
+        .then((voip) => console.log(`[anticall] clip mode on, in-call playback ${voip.active ? `ready (dialer: ${voip.dialer})` : 'unavailable: ' + voip.reason}`))
         .catch((e) => console.log('[anticall] voip setup failed:', e.message || e));
 };
 startAnticallVoip();
@@ -3617,7 +3618,8 @@ conn.ev.on('call', async (calls) => {
             // reject + clip instead of leaving the call ringing —
             // and record why, for `anticall status`.
             const videoMode = String(config.ANTI_CALL).toLowerCase() === 'true'
-                && String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true';
+                && (String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true'
+                    || String(config.ANTI_CALL_AUDIO).toLowerCase() === 'true');
             if (videoMode && !anticall.voipActive(conn)) {
                 // First call after restart/reconnect may arrive
                 // before the manager started (config loaded late):

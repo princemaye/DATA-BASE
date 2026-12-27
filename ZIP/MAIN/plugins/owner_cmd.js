@@ -728,6 +728,12 @@ cmd(
                     desc: "Answer video calls with saved clip (anticall video)",
                 },
                 {
+                    key: "ANTI_CALL_AUDIO",
+                    name: "Call Audio",
+                    type: "boolean",
+                    desc: "Answer audio calls with saved clip (anticall audio)",
+                },
+                {
                     key: "ANTI_DELETE",
                     name: "Anti Delete",
                     type: "boolean",
@@ -847,7 +853,7 @@ cmd(
             // one frame, icon + name + current-value pill per setting.
             const icons = {
                 ANTI_CALL: "📞", ANTI_LINK_ACTION: "🔗", ANTI_BAD_ACTION: "🤬",
-                STATUS_MENTION_ACTION: "📵", ANTI_CALL_ACTION: "☎️", ANTI_CALL_VIDEO: "🎬",
+                STATUS_MENTION_ACTION: "📵", ANTI_CALL_ACTION: "☎️", ANTI_CALL_VIDEO: "🎬", ANTI_CALL_AUDIO: "🎙️",
                 ANTI_DELETE: "🗑️", AUTO_REACT: "💟", AUTO_BLOCK: "⛔",
                 AUTO_READ_MESSAGE: "✔️", AUTO_READ_STATUS: "👀",
                 AUTO_REACT_STATUS: "❤️", AUTO_VOICE: "🎙️", AUTO_STICKER: "🏷️",
@@ -3452,7 +3458,8 @@ cmd(
                     `📞 *Anti-Call*\n` +
                     `${p}anticall on/off — reject calls\n` +
                     `Reply a video: ${p}anticall video\n` +
-                    `${p}anticall video off — stop clip mode\n` +
+                    `Reply audio/voice: ${p}anticall audio\n` +
+                    `${p}anticall video/audio off\n` +
                     `${p}anticall status`,
                 );
             }
@@ -3466,17 +3473,67 @@ cmd(
                 await saveSetting("ANTI_CALL_VIDEO", "false");
                 return reply("✅ Anti-Call *video OFF* — video calls will be rejected like normal calls.");
             }
+            if (parsed.kind === "audio-off") {
+                await saveSetting("ANTI_CALL_AUDIO", "false");
+                return reply("✅ Anti-Call *audio OFF* — audio calls will be rejected like normal calls.");
+            }
             if (parsed.kind === "status") {
+                // Restore/migrate clips with the database first.
+                await anticall.syncClipsWithDb().catch(() => {});
                 const clip = anticall.loadClip();
-                // Upgrade a pre-optimization clip in the background.
+                const audioClip = anticall.loadAudioClip();
                 if (clip && !clip.optimized) anticall.ensureOptimizedClip().catch(() => {});
+                if (audioClip && !audioClip.pcmPath) anticall.ensureOptimizedAudio().catch(() => {});
+                const db = anticall.dbSyncState();
                 return reply(
                     `📞 *Anti-Call:* ${anticall.isOn(config, "ANTI_CALL") ? "ON" : "OFF"}\n` +
                     `🎬 *Video clip mode:* ${anticall.isOn(config, "ANTI_CALL_VIDEO") ? "ON" : "OFF"}\n` +
-                    `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}${clip.optimized ? ` · optimized ${clip.optimized.width}x${clip.optimized.height} ${clip.optimized.fps}fps` : " · optimizing for smooth call playback…"}` : "none — reply a video with " + p + "anticall video"}\n` +
+                    `🎙️ *Audio clip mode:* ${anticall.isOn(config, "ANTI_CALL_AUDIO") ? "ON" : "OFF"}\n` +
+                    `💾 *Saved video:* ${clip ? `yes${anticall.clipSummary(clip)}${clip.optimized ? ` · optimized ${clip.optimized.width}x${clip.optimized.height} ${clip.optimized.fps}fps` : " · optimizing…"}` : "none — reply a video with " + p + "anticall video"}\n` +
+                    `💾 *Saved audio:* ${audioClip ? `yes (${audioClip.seconds}s)` : "none — reply audio/voice with " + p + "anticall audio"}\n` +
+                    `🗄️ *Database:* ${db.status}${db.bytes ? ` (${(db.bytes / 1024).toFixed(0)}KB)` : ""}${db.reason ? ` — ${db.reason}` : ""} — clips survive update/redeploy\n` +
                     `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"}${anticall.voipState(conn).warmed ? ", warmed" : ""})` : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}\n` +
                     `📞 *Last call:* ${anticall.formatLastAttempt()}`,
                 );
+            }
+
+            if (parsed.kind === "audio-on") {
+                let buffer = null;
+                let metaHint = {};
+                const currentAudio = mek?.message?.audioMessage;
+                if (currentAudio) {
+                    metaHint = currentAudio;
+                    buffer = await downloadMediaMessage(mek, "buffer", {}, {
+                        reuploadRequest: conn.updateMediaMessage, logger: console,
+                    });
+                } else {
+                    const target = quoted?.download ? quoted : (m?.quoted?.download ? m.quoted : null);
+                    const type = target?.type || target?.mtype || "";
+                    const mimetype = target?.mimetype || target?.msg?.mimetype || "";
+                    if (target && (type === "audioMessage" || mimetype.startsWith("audio/"))) {
+                        metaHint = target.msg || target.audioMessage || {};
+                        buffer = await target.download();
+                    }
+                }
+                let audioClip = anticall.loadAudioClip();
+                if (Buffer.isBuffer(buffer) && buffer.length) {
+                    audioClip = anticall.saveAudioClip(buffer, metaHint);
+                }
+                if (!audioClip) {
+                    return reply(`🎙️ Reply to an audio or voice note with *${p}anticall audio* so I can save it as the anti-call audio.`);
+                }
+                if (!audioClip.optimized) {
+                    await reply("⏳ Optimizing audio for in-call playback…");
+                    audioClip = await anticall.ensureOptimizedAudio() || audioClip;
+                }
+                await saveSetting("ANTI_CALL", "true");
+                await saveSetting("ANTI_CALL_AUDIO", "true");
+                const db = await anticall.persistClipsToDb();
+                const voip = await anticall.ensureVoipWithInstall(conn, config, {
+                    onInstall: () => reply("⏳ Installing call playback support (one time)…"),
+                });
+                return reply(anticall.formatAudioOn(audioClip, voip.active, voip.reason, db.saved)
+                    + (db.saved ? "" : `\n⚠️ Database save: ${db.reason}`));
             }
 
             // video-on: save a replied/current video if one is attached.
@@ -3515,13 +3572,15 @@ cmd(
 
             await saveSetting("ANTI_CALL", "true");
             await saveSetting("ANTI_CALL_VIDEO", "true");
+            const db = await anticall.persistClipsToDb();
 
             // Load the VoIP stack (ESM import); install it on demand
             // once if needed, then retry the load either way.
             const voip = await anticall.ensureVoipWithInstall(conn, config, {
                 onInstall: () => reply("⏳ Installing call playback support (one time)…"),
             });
-            return reply(anticall.formatVideoOn(clip, voip.active, voip.reason));
+            return reply(anticall.formatVideoOn(clip, voip.active, voip.reason, db.saved)
+                + (db.saved ? "" : `\n⚠️ Database save: ${db.reason}`));
         } catch (e) {
             console.log("Anticall error:", e.message || e);
             try { await m.react("❌"); } catch (_) {}

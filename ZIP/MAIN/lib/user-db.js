@@ -11,6 +11,7 @@ let inputConfig = {
   ANTI_BAD_ACTION: "delete",
   ANTI_CALL_ACTION: "delete",
   ANTI_CALL_VIDEO: "false",
+  ANTI_CALL_AUDIO: "false",
   ANTI_DELETE: "false",
   PREFIX: ".",
   AUTO_REACT: "false",
@@ -255,6 +256,7 @@ class GitHubUserData {
     config.ANTI_BAD_ACTION = get.ANTI_BAD_ACTION || "delete";
     config.ANTI_CALL_ACTION = get.ANTI_CALL_ACTION || "block";
     config.ANTI_CALL_VIDEO = get.ANTI_CALL_VIDEO || "false";
+    config.ANTI_CALL_AUDIO = get.ANTI_CALL_AUDIO || "false";
     config.ANTI_DELETE = get.ANTI_DELETE || "false";
     config.PREFIX = normalizePrefix(get.PREFIX);
     config.AUTO_REACT = get.AUTO_REACT || "false";
@@ -329,6 +331,40 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
         console.log("⚙️ Config : 🎉 Loaded");
     }
   
+
+    // Generic JSON file in the USER-DB repo (e.g. anticall clips in
+    // USER-DATABASE/<bot>/anticall.json, separate from config.json).
+    async getJsonFile(path) {
+        try {
+            const { data } = await this.octokit.repos.getContent({
+                owner: this.owner, repo: this.repo, path,
+            });
+            if (!data || !data.content) return null;
+            return JSON.parse(Buffer.from(data.content, "base64").toString("utf8"));
+        } catch (err) {
+            if (err.status === 404) return null;
+            throw err;
+        }
+    }
+
+    async putJsonFile(path, content, message = "Save file") {
+        let sha;
+        try {
+            const { data } = await this.octokit.repos.getContent({
+                owner: this.owner, repo: this.repo, path,
+            });
+            sha = data && data.sha;
+        } catch (err) {
+            if (err.status !== 404) throw err;
+        }
+        const response = await this.octokit.repos.createOrUpdateFileContents({
+            owner: this.owner, repo: this.repo, path, message,
+            content: Buffer.from(JSON.stringify(content)).toString("base64"),
+            ...(sha ? { sha } : {}),
+        });
+        return response.data;
+    }
+
     async startDB(path, message, user) {
     await this.saveFile(path, message, user);
     await this.updb(path);

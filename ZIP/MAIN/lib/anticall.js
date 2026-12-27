@@ -17,12 +17,20 @@
 // a normal video message. The bot never claims in-call playback unless
 // the VoIP manager actually loaded on this socket.
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
 const CLIP_DIR_NAME = '.prince-anticall';
 const MAX_CLIP_BYTES = 64 * 1024 * 1024;
-const MAX_CLIP_SECONDS = 300;
+// No short cap: call length follows clip length exactly (30s clip =
+// 30s call, 1h clip = 1h call). The ceiling is storage: clips are
+// persisted in the bot database (see DB section), so the optimized
+// file must fit MAX_DB_BYTES. Audio at 40kbit/s fits ~1h; video
+// bitrate adapts down for long clips to fit.
+const MAX_CLIP_SECONDS = 3600;
+const MAX_DB_BYTES = 24 * 1024 * 1024;
+const DB_CHUNK_CHARS = 512 * 1024;
 const VOIP_PACKAGES = ['baileys@^7.3.0', 'baileys-voip@0.1.3', 'node-datachannel@^0.33.6'];
 // Call-friendly encode profile. baileys-voip's createVideoResource
 // otherwise re-encodes LIVE during the call with two ffmpeg processes
@@ -56,6 +64,9 @@ function clipPaths(rootDir) {
         meta: path.join(dir, 'clip.json'),
         h264: path.join(dir, 'clip.h264'), // Annex-B passthrough for the call
         pcm: path.join(dir, 'clip.pcm'), // s16le mono 16 kHz raw audio
+        audio: path.join(dir, 'audio.m4a'), // optimized audio-call clip
+        audioMeta: path.join(dir, 'audio.json'),
+        audioPcm: path.join(dir, 'audio.pcm'),
     };
 }
 
@@ -132,7 +143,7 @@ function saveClip(buffer, metaHint = {}, rootDir) {
     }
     if (meta.seconds > MAX_CLIP_SECONDS) {
         try { fs.unlinkSync(tmp); } catch (_) {}
-        throw new Error(`video is over ${MAX_CLIP_SECONDS}s`);
+        throw new Error(`video is over ${Math.round(MAX_CLIP_SECONDS / 60)} minutes`);
     }
     fs.renameSync(tmp, paths.clip);
     // A new clip invalidates any pre-encoded call files from the old one.
@@ -218,6 +229,11 @@ async function ensureOptimizedClip(rootDir, options = {}) {
         };
         try {
             const size = callVideoSize(clip);
+            // Long clips: lower bitrate so optimized file fits DB.
+            const fitBitrate = clip.seconds > 0
+                ? Math.floor((MAX_DB_BYTES * 0.92 * 8) / clip.seconds) - 64000
+                : CALL_VIDEO.bitrate;
+            const videoBitrate = Math.max(120000, Math.min(CALL_VIDEO.bitrate, fitBitrate));
             const vf = `scale=w='min(${CALL_VIDEO.maxWidth},iw)':h='min(${CALL_VIDEO.maxHeight},ih)'`
                 + `:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=${CALL_VIDEO.fps},format=yuv420p`;
             const enc = await runFfmpeg([
@@ -226,9 +242,9 @@ async function ensureOptimizedClip(rootDir, options = {}) {
                 '-vf', vf,
                 '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', '3.1',
                 '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-                '-b:v', String(CALL_VIDEO.bitrate),
-                '-maxrate', String(CALL_VIDEO.bitrate),
-                '-bufsize', String(Math.round(CALL_VIDEO.bitrate / 2)),
+                '-b:v', String(videoBitrate),
+                '-maxrate', String(videoBitrate),
+                '-bufsize', String(Math.round(videoBitrate / 2)),
                 '-g', String(CALL_VIDEO.keyframeInterval),
                 '-keyint_min', String(CALL_VIDEO.keyframeInterval),
                 '-sc_threshold', '0', '-bf', '0',
@@ -281,13 +297,13 @@ async function ensureOptimizedClip(rootDir, options = {}) {
                     width: probed.width || size.width,
                     height: probed.height || size.height,
                     fps: CALL_VIDEO.fps,
-                    bitrate: CALL_VIDEO.bitrate,
+                    bitrate: videoBitrate,
                     at: new Date().toISOString(),
                 },
             };
             fs.writeFileSync(paths.meta, JSON.stringify(meta, null, 2));
             log(`[anticall] clip optimized for calls: ${meta.width}x${meta.height} ${CALL_VIDEO.fps}fps `
-                + `${Math.round(CALL_VIDEO.bitrate / 1000)}kbps, ${(meta.bytes / 1024).toFixed(0)}KB`);
+                + `${Math.round(videoBitrate / 1000)}kbps, ${(meta.bytes / 1024).toFixed(0)}KB`);
             return (options.loadClip || loadClip)(rootDir);
         } catch (e) {
             cleanup();
@@ -309,6 +325,319 @@ async function ensureOptimizedClip(rootDir, options = {}) {
     return attempt;
 }
 
+// ── Audio clip (audio calls) ─────────────────────────────────────────
+// Reply to an audio / voice note with `anticall audio`: saved,
+// optimized once to AAC mono 40kbit/s (1h ≈ 18MB, fits the DB),
+// raw PCM derived for passthrough playback. Incoming AUDIO calls
+// are answered and play it; video calls use the video clip.
+function saveAudioClip(buffer, metaHint = {}, rootDir) {
+    if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error('empty audio');
+    if (buffer.length > MAX_CLIP_BYTES) throw new Error('audio is over 64MB');
+    const paths = clipPaths(rootDir);
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const tmp = `${paths.audio}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, buffer);
+    let meta = normalizeMeta(metaHint);
+    if (!meta.seconds) {
+        const probed = probeClipFile(tmp);
+        meta = normalizeMeta({ seconds: probed.seconds, mimetype: metaHint.mimetype });
+    }
+    if (meta.seconds > MAX_CLIP_SECONDS) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw new Error(`audio is over ${Math.round(MAX_CLIP_SECONDS / 60)} minutes`);
+    }
+    fs.renameSync(tmp, paths.audio);
+    try { fs.unlinkSync(paths.audioPcm); } catch (_) {}
+    const saved = {
+        seconds: meta.seconds, mimetype: metaHint.mimetype || 'audio/mp4',
+        bytes: buffer.length, savedAt: new Date().toISOString(), optimized: null,
+    };
+    fs.writeFileSync(paths.audioMeta, JSON.stringify(saved, null, 2));
+    return saved;
+}
+
+function loadAudioClip(rootDir) {
+    const paths = clipPaths(rootDir);
+    try {
+        if (!fs.existsSync(paths.audio)) return null;
+        const raw = JSON.parse(fs.readFileSync(paths.audioMeta, 'utf8'));
+        return {
+            seconds: Math.round(Number(raw.seconds) || 0),
+            mimetype: raw.mimetype || 'audio/mp4',
+            path: paths.audio,
+            bytes: fs.statSync(paths.audio).size,
+            savedAt: raw.savedAt,
+            optimized: raw.optimized || null,
+            pcmPath: fs.existsSync(paths.audioPcm) && fs.statSync(paths.audioPcm).size > 0
+                ? paths.audioPcm : null,
+            optimizeError: raw.optimizeError || null,
+        };
+    } catch (_) { return null; }
+}
+
+const audioOptimizeInFlight = new Map();
+async function ensureOptimizedAudio(rootDir, options = {}) {
+    const paths = clipPaths(rootDir);
+    const clip = (options.loadAudioClip || loadAudioClip)(rootDir);
+    if (!clip) return null;
+    if (clip.optimized && clip.pcmPath && !options.force) return clip;
+    if (audioOptimizeInFlight.has(paths.dir)) return audioOptimizeInFlight.get(paths.dir);
+    const log = options.log || console.log;
+    const attempt = (async () => {
+        const stamp = `${process.pid}-${Date.now()}`;
+        const tmpM4a = path.join(paths.dir, `audio.opt-${stamp}.m4a`);
+        const tmpPcm = path.join(paths.dir, `audio.opt-${stamp}.pcm`);
+        const cleanup = () => { for (const f of [tmpM4a, tmpPcm]) { try { fs.unlinkSync(f); } catch (_) {} } };
+        try {
+            if (!clip.optimized) {
+                const enc = await runFfmpeg([
+                    '-hide_banner', '-loglevel', 'error', '-y', '-i', paths.audio,
+                    '-map', '0:a:0', '-c:a', 'aac', '-ac', '1', '-ar', '48000', '-b:a', '40k',
+                    '-movflags', '+faststart', tmpM4a,
+                ], options);
+                if (!enc.ok) throw new Error(`audio transcode failed (${enc.code}): ${enc.tail}`);
+                const current = (options.loadAudioClip || loadAudioClip)(rootDir);
+                if (!current || current.savedAt !== clip.savedAt) { cleanup(); return current; }
+                fs.renameSync(tmpM4a, paths.audio);
+            }
+            const pcm = await runFfmpeg([
+                '-hide_banner', '-loglevel', 'error', '-y', '-i', paths.audio,
+                '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', tmpPcm,
+            ], options);
+            if (!pcm.ok) throw new Error(`audio pcm failed (${pcm.code}): ${pcm.tail}`);
+            fs.renameSync(tmpPcm, paths.audioPcm);
+            const probed = probeClipFile(paths.audio);
+            const meta = {
+                seconds: probed.seconds || clip.seconds,
+                mimetype: 'audio/mp4',
+                bytes: fs.statSync(paths.audio).size,
+                savedAt: clip.savedAt,
+                optimized: { version: OPTIMIZE_VERSION, bitrate: 40000, at: new Date().toISOString() },
+            };
+            fs.writeFileSync(paths.audioMeta, JSON.stringify(meta, null, 2));
+            log(`[anticall] audio clip optimized: ${meta.seconds}s, ${(meta.bytes / 1024).toFixed(0)}KB`);
+            return (options.loadAudioClip || loadAudioClip)(rootDir);
+        } catch (e) {
+            cleanup();
+            const reason = shortError(e);
+            log('[anticall] audio optimize failed, keeping raw audio:', reason);
+            try {
+                const raw = JSON.parse(fs.readFileSync(paths.audioMeta, 'utf8'));
+                if (raw.savedAt === clip.savedAt) {
+                    raw.optimizeError = reason;
+                    fs.writeFileSync(paths.audioMeta, JSON.stringify(raw, null, 2));
+                }
+            } catch (_) {}
+            return (options.loadAudioClip || loadAudioClip)(rootDir);
+        } finally { audioOptimizeInFlight.delete(paths.dir); }
+    })();
+    audioOptimizeInFlight.set(paths.dir, attempt);
+    return attempt;
+}
+
+// Derive passthrough files (h264 + pcm) from an already-optimized
+// clip.mp4 by stream copy — used after DB restore, no re-encode.
+async function deriveVideoPassthrough(rootDir, options = {}) {
+    const paths = clipPaths(rootDir);
+    const clip = loadClip(rootDir);
+    if (!clip) return null;
+    if (clip.h264Path && clip.pcmPath) return clip;
+    const stamp = `${process.pid}-${Date.now()}`;
+    const tmpH264 = path.join(paths.dir, `clip.derive-${stamp}.h264`);
+    const tmpPcm = path.join(paths.dir, `clip.derive-${stamp}.pcm`);
+    const h264 = await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', paths.clip,
+        '-map', '0:v:0', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', tmpH264], options);
+    if (!h264.ok) { try { fs.unlinkSync(tmpH264); } catch (_) {} return clip; }
+    let pcm = await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', paths.clip,
+        '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', tmpPcm], options);
+    if (!pcm.ok) {
+        pcm = await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
+            '-i', 'anullsrc=r=16000:cl=mono', '-t', String(Math.max(1, clip.seconds || 30)),
+            '-f', 's16le', tmpPcm], options);
+    }
+    fs.renameSync(tmpH264, paths.h264);
+    if (pcm.ok) fs.renameSync(tmpPcm, paths.pcm); else { try { fs.unlinkSync(tmpPcm); } catch (_) {} }
+    return loadClip(rootDir);
+}
+
+// ── Database persistence ─────────────────────────────────────────────
+// Clips live in the bot database (USER-DB repo, separate
+// USER-DATABASE/<bot>/anticall.json beside config.json so the config
+// file stays small), chunked base64 with sha256. Only the optimized
+// MP4 / M4A is stored; passthrough files are derived on restore.
+// Update/redeploy/reinstall therefore keeps the clips: on startup
+// the DB copy is restored to .prince-anticall, and an existing local
+// clip with no DB copy is migrated up automatically.
+let dbSync = { status: 'not checked yet', at: null, bytes: 0, reason: null };
+function dbSyncState() { return dbSync; }
+
+function encodeChunks(buffer) {
+    const b64 = buffer.toString('base64');
+    const chunks = [];
+    for (let i = 0; i < b64.length; i += DB_CHUNK_CHARS) chunks.push(b64.slice(i, i + DB_CHUNK_CHARS));
+    return {
+        bytes: buffer.length,
+        sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
+        chunks,
+    };
+}
+function decodeChunks(entry) {
+    if (!entry || !Array.isArray(entry.chunks)) throw new Error('bad db clip entry');
+    const buffer = Buffer.from(entry.chunks.join(''), 'base64');
+    if (entry.bytes && buffer.length !== entry.bytes) throw new Error('db clip size mismatch');
+    if (entry.sha256 && crypto.createHash('sha256').update(buffer).digest('hex') !== entry.sha256) {
+        throw new Error('db clip checksum mismatch');
+    }
+    return buffer;
+}
+
+function buildDbPayload(rootDir) {
+    const video = loadClip(rootDir);
+    const audio = loadAudioClip(rootDir);
+    const payload = { version: 1, updatedAt: new Date().toISOString(), video: null, audio: null };
+    let total = 0;
+    if (video) {
+        const file = encodeChunks(fs.readFileSync(video.path));
+        total += file.bytes;
+        payload.video = {
+            meta: { width: video.width, height: video.height, seconds: video.seconds,
+                mimetype: video.mimetype, savedAt: video.savedAt, optimized: video.optimized },
+            file,
+        };
+    }
+    if (audio) {
+        const file = encodeChunks(fs.readFileSync(audio.path));
+        total += file.bytes;
+        payload.audio = {
+            meta: { seconds: audio.seconds, mimetype: audio.mimetype,
+                savedAt: audio.savedAt, optimized: audio.optimized },
+            file,
+        };
+    }
+    payload.totalBytes = total;
+    return payload;
+}
+
+function defaultDbAdapter() {
+    try {
+        const dbData = require('./config');
+        if (!dbData.TOKEN || !dbData.USER_NAME || !dbData.REPO_NAME || !dbData.key) return null;
+        const DBM = require('./user-db');
+        const db = new DBM(dbData.TOKEN, dbData.USER_NAME, dbData.REPO_NAME);
+        const dbPath = `USER-DATABASE/${dbData.key}/anticall.json`;
+        return {
+            read: () => db.getJsonFile(dbPath),
+            write: (payload) => db.putJsonFile(dbPath, payload, 'Anti-call clips'),
+        };
+    } catch (_) { return null; }
+}
+
+async function persistClipsToDb(rootDir, options = {}) {
+    const log = options.log || console.log;
+    const adapter = options.dbAdapter || defaultDbAdapter();
+    if (!adapter) {
+        dbSync = { status: 'unavailable', at: new Date().toISOString(), bytes: 0, reason: 'bot database not ready yet' };
+        return { saved: false, reason: dbSync.reason };
+    }
+    const payload = buildDbPayload(rootDir);
+    if (!payload.video && !payload.audio) return { saved: false, reason: 'no clip to save' };
+    if (payload.totalBytes > MAX_DB_BYTES) {
+        const reason = `clip is ${(payload.totalBytes / 1048576).toFixed(1)}MB optimized, over the ${Math.round(MAX_DB_BYTES / 1048576)}MB database limit — use a shorter clip`;
+        dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
+        return { saved: false, reason };
+    }
+    try {
+        await adapter.write(payload);
+        dbSync = { status: 'saved', at: new Date().toISOString(), bytes: payload.totalBytes, reason: null };
+        log(`[anticall] clips saved to database (${(payload.totalBytes / 1024).toFixed(0)}KB)`);
+        return { saved: true, bytes: payload.totalBytes };
+    } catch (e) {
+        const reason = shortError(e);
+        dbSync = { status: 'failed', at: new Date().toISOString(), bytes: payload.totalBytes, reason };
+        log('[anticall] database save failed:', reason);
+        return { saved: false, reason };
+    }
+}
+
+async function restoreClipsFromDb(rootDir, options = {}) {
+    const log = options.log || console.log;
+    const adapter = options.dbAdapter || defaultDbAdapter();
+    if (!adapter) return { restored: false, reason: 'bot database not ready yet' };
+    let payload;
+    try { payload = await adapter.read(); } catch (e) { return { restored: false, reason: shortError(e) }; }
+    if (!payload || (!payload.video && !payload.audio)) return { restored: false, reason: 'no clips in database' };
+    const paths = clipPaths(rootDir);
+    fs.mkdirSync(paths.dir, { recursive: true });
+    let restored = [];
+    const newer = (dbSavedAt, local) => !local || String(dbSavedAt || '') > String(local.savedAt || '');
+    if (payload.video && newer(payload.video.meta?.savedAt, loadClip(rootDir))) {
+        fs.writeFileSync(paths.clip, decodeChunks(payload.video.file));
+        for (const stale of [paths.h264, paths.pcm]) { try { fs.unlinkSync(stale); } catch (_) {} }
+        const m = payload.video.meta || {};
+        fs.writeFileSync(paths.meta, JSON.stringify({
+            width: m.width || 0, height: m.height || 0, seconds: m.seconds || 0,
+            orientation: orientationOf(m.width, m.height), mimetype: m.mimetype || 'video/mp4',
+            bytes: payload.video.file.bytes, savedAt: m.savedAt, optimized: m.optimized || null,
+        }, null, 2));
+        restored.push('video');
+    }
+    if (payload.audio && newer(payload.audio.meta?.savedAt, loadAudioClip(rootDir))) {
+        fs.writeFileSync(paths.audio, decodeChunks(payload.audio.file));
+        try { fs.unlinkSync(paths.audioPcm); } catch (_) {}
+        const m = payload.audio.meta || {};
+        fs.writeFileSync(paths.audioMeta, JSON.stringify({
+            seconds: m.seconds || 0, mimetype: m.mimetype || 'audio/mp4',
+            bytes: payload.audio.file.bytes, savedAt: m.savedAt, optimized: m.optimized || null,
+        }, null, 2));
+        restored.push('audio');
+    }
+    if (restored.length) {
+        dbSync = { status: 'restored', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null };
+        log(`[anticall] clips restored from database: ${restored.join(', ')}`);
+        // Derive passthrough so first call is smooth.
+        if (restored.includes('video')) await deriveVideoPassthrough(rootDir, options).catch(() => {});
+        if (restored.includes('audio')) await ensureOptimizedAudio(rootDir, options).catch(() => {});
+    }
+    return { restored: restored.length > 0, kinds: restored };
+}
+
+// Startup sync: restore DB clips if local missing/older; migrate an
+// existing local clip up if DB has none/older. Never throws.
+async function syncClipsWithDb(rootDir, options = {}) {
+    const log = options.log || console.log;
+    try {
+        const adapter = options.dbAdapter || defaultDbAdapter();
+        if (!adapter) return { action: 'no-db' };
+        const payload = await adapter.read().catch(() => null);
+        const localVideo = loadClip(rootDir);
+        const localAudio = loadAudioClip(rootDir);
+        const dbVideoAt = payload?.video?.meta?.savedAt || '';
+        const dbAudioAt = payload?.audio?.meta?.savedAt || '';
+        const needRestore = (payload?.video && (!localVideo || dbVideoAt > String(localVideo.savedAt || '')))
+            || (payload?.audio && (!localAudio || dbAudioAt > String(localAudio.savedAt || '')));
+        if (needRestore) {
+            const r = await restoreClipsFromDb(rootDir, { ...options, dbAdapter: adapter });
+            if (r.restored) return { action: 'restored', kinds: r.kinds };
+        }
+        const needMigrate = (localVideo && String(localVideo.savedAt || '') > dbVideoAt)
+            || (localAudio && String(localAudio.savedAt || '') > dbAudioAt);
+        if (needMigrate) {
+            // Optimize first so DB holds the small call-ready file.
+            if (localVideo && !localVideo.optimized) await ensureOptimizedClip(rootDir, options).catch(() => {});
+            if (localAudio && !localAudio.optimized) await ensureOptimizedAudio(rootDir, options).catch(() => {});
+            const r = await persistClipsToDb(rootDir, { ...options, dbAdapter: adapter });
+            return { action: r.saved ? 'migrated' : 'migrate-failed', reason: r.reason };
+        }
+        if (payload?.video || payload?.audio) {
+            dbSync = { status: 'saved', at: new Date().toISOString(), bytes: payload.totalBytes || 0, reason: null };
+        }
+        return { action: 'in-sync' };
+    } catch (e) {
+        log('[anticall] database sync failed:', shortError(e));
+        return { action: 'failed', reason: shortError(e) };
+    }
+}
+
 function clipSummary(input) {
     const meta = normalizeMeta(input);
     const parts = [];
@@ -319,13 +648,21 @@ function clipSummary(input) {
 
 // The exact confirmation style the owner asked for. The second sentence
 // only promises in-call playback when the VoIP stack really loaded.
-function formatVideoOn(meta, voipAvailable, reason) {
-    const head = `✅ Anti-Call *video ON* — auto-detected video, clip saved${clipSummary(meta)}. `;
+function formatVideoOn(meta, voipAvailable, reason, dbSaved) {
+    const head = `✅ Anti-Call *video ON* — auto-detected video, clip saved${clipSummary(meta)}${dbSaved ? ' to database' : ''}. `;
     if (voipAvailable) {
         return head + 'Incoming video calls will be answered and play it inside the call.';
     }
     const why = reason ? ` Reason: ${String(reason).replace(/\s+/g, ' ').slice(0, 220)}` : '';
     return head + 'Incoming video calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys, so the clip is delivered as a video message.' + why;
+}
+
+function formatAudioOn(meta, voipAvailable, reason, dbSaved) {
+    const secs = Math.round(Number(meta?.seconds) || 0);
+    const head = `✅ Anti-Call *audio ON* — auto-detected audio, clip saved${secs ? ` (${secs}s)` : ''}${dbSaved ? ' to database' : ''}. `;
+    if (voipAvailable) return head + 'Incoming audio calls will be answered and play it inside the call.';
+    const why = reason ? ` Reason: ${String(reason).replace(/\s+/g, ' ').slice(0, 220)}` : '';
+    return head + 'Incoming audio calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys.' + why;
 }
 
 function parseAnticallArgs(q) {
@@ -334,6 +671,10 @@ function parseAnticallArgs(q) {
     if (words[0] === 'video') {
         if (words[1] === 'off') return { kind: 'video-off' };
         return { kind: 'video-on' }; // "video", "video on", reply-to-video
+    }
+    if (words[0] === 'audio') {
+        if (words[1] === 'off') return { kind: 'audio-off' };
+        return { kind: 'audio-on' };
     }
     if (words[0] === 'on') return { kind: 'on' };
     if (words[0] === 'off') return { kind: 'off' };
@@ -621,6 +962,17 @@ async function warmDatachannel(native, log = console.log) {
 async function prewarmClip(rootDir, options = {}) {
     const log = options.log || console.log;
     try {
+        // Restore/migrate clips from/to the database first, so an
+        // update or redeploy that wiped .prince-anticall still has
+        // the clips before the first call. Bounded by race below.
+        if (options.db !== false) {
+            await Promise.race([
+                syncClipsWithDb(rootDir, { ...options, log }),
+                new Promise((r) => { const t = setTimeout(r, options.dbSyncTimeoutMs ?? 90000); if (t.unref) t.unref(); }),
+            ]).catch(() => {});
+        }
+        const audioClip = loadAudioClip(rootDir);
+        if (audioClip && !audioClip.pcmPath) ensureOptimizedAudio(rootDir, { log }).catch(() => {});
         const optimize = options.optimizeClip || ensureOptimizedClip;
         const clip = await Promise.race([
             Promise.resolve().then(() => optimize(rootDir, { log })),
@@ -630,7 +982,7 @@ async function prewarmClip(rootDir, options = {}) {
                 if (t.unref) t.unref();
             }),
         ]);
-        for (const file of [clip?.h264Path, clip?.pcmPath]) {
+        for (const file of [clip?.h264Path, clip?.pcmPath, loadAudioClip(rootDir)?.pcmPath]) {
             if (file) { try { fs.readFileSync(file); } catch (_) {} }
         }
         return { hasClip: !!clip, clipOptimized: !!clip?.optimized };
@@ -807,7 +1159,8 @@ function voipState(conn) {
 async function handleVoipIncoming(offer, config, options = {}) {
     const voip = options.voip;
     const log = options.log || console.log;
-    const clip = (options.loadClip || loadClip)(options.rootDir);
+    const videoClip = (options.loadClip || loadClip)(options.rootDir);
+    const audioClip = (options.loadAudioClip || loadAudioClip)(options.rootDir);
     const attemptNumber = ++voipCallCounter;
     const base = {
         id: offer.id, from: offer.from || offer.caller,
@@ -817,13 +1170,17 @@ async function handleVoipIncoming(offer, config, options = {}) {
     recordAttempt({ ...base, stage: 'incoming-seen' });
     log(`[anticall] incoming ${base.isVideo ? 'video' : 'audio'}${base.isGroup ? ' group' : ''} call from ${maskJid(base.from)}`);
     const videoMode = isOn(config, 'ANTI_CALL') && isOn(config, 'ANTI_CALL_VIDEO')
-        && offer.isVideo && !offer.isGroup && clip;
-    if (!videoMode) {
+        && offer.isVideo && !offer.isGroup && videoClip;
+    const audioMode = isOn(config, 'ANTI_CALL') && isOn(config, 'ANTI_CALL_AUDIO')
+        && !offer.isVideo && !offer.isGroup && audioClip;
+    const clip = videoMode ? videoClip : audioClip;
+    if (!videoMode && !audioMode) {
         const reason = !isOn(config, 'ANTI_CALL') ? 'anti-call is OFF'
-            : !isOn(config, 'ANTI_CALL_VIDEO') ? 'video clip mode is OFF'
-            : !offer.isVideo ? 'offer is not video (isVideo=false)'
             : offer.isGroup ? 'group call'
-            : 'no saved clip';
+            : offer.isVideo && !isOn(config, 'ANTI_CALL_VIDEO') ? 'video clip mode is OFF'
+            : offer.isVideo ? 'no saved video clip'
+            : !isOn(config, 'ANTI_CALL_AUDIO') ? 'audio clip mode is OFF'
+            : 'no saved audio clip';
         if (isOn(config, 'ANTI_CALL')) await offer.reject().catch(() => {});
         recordAttempt({ ...base, stage: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored', reason });
         return { action: isOn(config, 'ANTI_CALL') ? 'rejected' : 'ignored', reason };
@@ -842,7 +1199,7 @@ async function handleVoipIncoming(offer, config, options = {}) {
             acceptAttempts += 1;
             try {
                 recordAttempt({ ...base, stage: 'accepting', acceptAttempts });
-                const acceptPromise = offer.accept({ video: true, fps: CALL_VIDEO.fps });
+                const acceptPromise = offer.accept(videoMode ? { video: true, fps: CALL_VIDEO.fps } : { video: false });
                 let timedOut = false;
                 call = await Promise.race([
                     acceptPromise,
@@ -883,11 +1240,15 @@ async function handleVoipIncoming(offer, config, options = {}) {
         // and send the saved clip as a video message.
         await offer.reject().catch(() => {});
         const conn = options.conn;
-        if (conn && base.from && typeof conn.sendMessage === 'function') {
-            await conn.sendMessage(base.from, {
+        if (conn && base.from && typeof conn.sendMessage === 'function' && clip) {
+            await conn.sendMessage(base.from, videoMode ? {
                 video: fs.readFileSync(clip.path),
                 mimetype: clip.mimetype || 'video/mp4',
                 caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
+            } : {
+                audio: fs.readFileSync(clip.path),
+                mimetype: clip.mimetype || 'audio/mp4',
+                caption: '📞 *Anti-Call*\nAudio calls are not accepted here.',
             }).catch(() => {});
         }
         return { action: 'accept-failed', reason, attemptNumber, coldStart: base.coldStart, acceptAttempts };
@@ -910,27 +1271,27 @@ async function handleVoipIncoming(offer, config, options = {}) {
             recordAttempt({ ...base, stage: 'call-ended', reason: endReason ? String(endReason) : undefined });
         });
     }
-    const size = clip.optimized
+    const size = videoMode && clip.optimized
         ? { width: clip.optimized.width, height: clip.optimized.height }
         : callVideoSize(clip);
-    const videoPlayer = voip.createVideoPlayer();
     const audioPlayer = voip.createAudioPlayer();
-    call.subscribe(videoPlayer);
     call.subscribe(audioPlayer);
+    const videoPlayer = videoMode ? voip.createVideoPlayer() : null;
+    if (videoPlayer) call.subscribe(videoPlayer);
     // Optimized clip: pre-encoded Annex-B + raw PCM pass straight
     // through, zero ffmpeg during the call. Raw clip (not optimized
     // yet / transcode failed): baileys-voip re-encodes live, so pin
     // it to the same low profile and optimize in the background so
     // the NEXT call is passthrough.
-    if (clip.h264Path) {
+    if (videoMode && clip.h264Path) {
         videoPlayer.play(voip.createVideoResource(clip.h264Path, {
             ...size,
             fps: CALL_VIDEO.fps,
-            bitrate: CALL_VIDEO.bitrate,
+            bitrate: clip.optimized?.bitrate || CALL_VIDEO.bitrate,
             keyframeInterval: CALL_VIDEO.keyframeInterval,
             inputType: voip.VideoStreamType?.H264 ?? 'h264',
         }));
-    } else {
+    } else if (videoMode) {
         ensureOptimizedClip(options.rootDir, { log }).catch(() => {});
         videoPlayer.play(voip.createVideoResource(clip.path, {
             ...size,
@@ -939,15 +1300,18 @@ async function handleVoipIncoming(offer, config, options = {}) {
             keyframeInterval: CALL_VIDEO.keyframeInterval,
         }));
     }
+    if (!videoMode && !clip.pcmPath) ensureOptimizedAudio(options.rootDir, { log }).catch(() => {});
     try {
         audioPlayer.play(clip.pcmPath
             ? voip.createAudioResource(clip.pcmPath, { inputType: voip.StreamType?.Raw ?? 'raw' })
             : voip.createAudioResource(clip.path));
     } catch (_) { /* silent clip */ }
-    const hangupMs = Math.max(5000, (clip.seconds || 30) * 1000 + 2000);
+    // Call lasts exactly the clip: 30s clip = ~30s call, 1h = 1h.
+    // +2s tail so the last frames/sound finish before hangup.
+    const hangupMs = (clip.seconds || 30) * 1000 + 2000;
     const timer = setTimeout(() => { try { call.hangup(); } catch (_) {} }, hangupMs);
     if (timer.unref) timer.unref();
-    return { action: 'answered-video', size, attemptNumber, coldStart: base.coldStart, acceptAttempts };
+    return { action: videoMode ? 'answered-video' : 'answered-audio', size: videoMode ? size : undefined, seconds: clip.seconds || 30, hangupMs, attemptNumber, coldStart: base.coldStart, acceptAttempts };
 }
 
 // ── Fallback: reject + send clip ─────────────────────────────────────
@@ -958,7 +1322,9 @@ async function handleCallEvent(conn, call, config, options = {}) {
     const isVideo = !!call.isVideo;
     const isGroup = !!call.isGroup;
     const clip = (options.loadClip || loadClip)(options.rootDir);
+    const audioClip = (options.loadAudioClip || loadAudioClip)(options.rootDir);
     const videoMode = isOn(config, 'ANTI_CALL_VIDEO') && isVideo && !isGroup && clip;
+    const audioMode = isOn(config, 'ANTI_CALL_AUDIO') && !isVideo && !isGroup && audioClip;
     recordAttempt({
         id: call.id, from: callerJid, isVideo, isGroup,
         stage: 'fallback-reject', reason: options.reason,
@@ -971,12 +1337,16 @@ async function handleCallEvent(conn, call, config, options = {}) {
         await conn.updateBlockStatus(callerJid, 'block').catch(() => {});
     }
 
-    if (videoMode) {
+    if (videoMode || audioMode) {
         try {
-            await conn.sendMessage(callerJid, {
+            await conn.sendMessage(callerJid, videoMode ? {
                 video: fs.readFileSync(clip.path),
                 mimetype: clip.mimetype || 'video/mp4',
                 caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
+            } : {
+                audio: fs.readFileSync(audioClip.path),
+                mimetype: audioClip.mimetype || 'audio/mp4',
+                caption: '📞 *Anti-Call*\nAudio calls are not accepted here.',
             });
             return { action: 'rejected-sent-clip' };
         } catch (_) { /* fall through to text */ }
@@ -990,7 +1360,10 @@ async function handleCallEvent(conn, call, config, options = {}) {
 module.exports = {
     CLIP_DIR_NAME, MAX_CLIP_BYTES, MAX_CLIP_SECONDS, VOIP_PACKAGES, CALL_VIDEO,
     clipPaths, orientationOf, normalizeMeta, parseFfmpegProbe, probeClipFile,
-    saveClip, loadClip, ensureOptimizedClip, clipSummary, formatVideoOn, parseAnticallArgs,
+    saveClip, loadClip, ensureOptimizedClip, clipSummary, formatVideoOn, formatAudioOn, parseAnticallArgs,
+    saveAudioClip, loadAudioClip, ensureOptimizedAudio, deriveVideoPassthrough,
+    buildDbPayload, persistClipsToDb, restoreClipsFromDb, syncClipsWithDb, dbSyncState,
+    encodeChunks, decodeChunks, MAX_DB_BYTES,
     isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,
     shimSocketForVoip, recordAttempt, lastCallAttempt, formatLastAttempt,
