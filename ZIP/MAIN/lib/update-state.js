@@ -9,11 +9,23 @@
 //
 // Flow:
 //   .update  -> fetch latest commit from the update repo
-//            -> same as saved  : "already up to date", nothing deleted
-//            -> different/none : write .prince-update-pending.json, delete
-//                                core files, restart (loader re-downloads)
-//   startup  -> pending file found: promote it to saved state + mirror to DB
-//            -> no state at all (fresh deploy): record latest as installed
+//            -> same as saved  : "already up to date", nothing changed
+//            -> files already match latest (state missing/stale, e.g. a
+//               redeploy downloaded the newest core): record the commit
+//               locally + in DB, no reinstall, no restart
+//            -> different/none : safe-update swap, then record the commit
+//               locally + in DB *before* restarting
+//   startup  -> pending file found: promote it + mirror to DB
+//            -> local state only: mirror it to DB (self-heal)
+//            -> DB state only: restore the local file from DB
+//            -> no state at all: record latest only if installed files
+//               verifiably match it
+//
+// Why DB-before-restart matters: hosts like Heroku/Koyeb have an ephemeral
+// filesystem — a restart/redeploy wipes .prince-update.json and the pending
+// file, so promotion-after-restart never happens there and every .update
+// reinstalled. The DB copy is the one that survives, so it is written (and
+// verified) while the old process is still alive.
 const fs = require("fs");
 const path = require("path");
 
@@ -165,24 +177,60 @@ async function fetchReleaseVersion(user, repo, opts = {}) {
 }
 
 // Mirror the installed commit into the per-bot USER-DB config, through the
-// same ymd_db.input path setenv uses. Best-effort: DB failure must never
-// block an update or boot. Local file stays the source of truth.
+// same ymd_db.input path setenv uses. Returns true only when the DB write
+// actually landed: ymd_db.input swallows its own errors and returns
+// undefined on failure, so an unchecked call used to report success while
+// UPDATE_COMMIT was never saved.
 async function mirrorToDb(ymdDb, tableName, state) {
-    if (!ymdDb || !tableName || !state) return false;
+    if (!ymdDb || !tableName || !state || !state.commit) return false;
     try {
-        if (state.commit) {
-            await ymdDb.input(tableName, "UPDATE_COMMIT", state.commit, "Update commit");
-        }
-        await ymdDb.input(
+        const savedCommit = await ymdDb.input(tableName, "UPDATE_COMMIT", state.commit, "Update commit");
+        if (!savedCommit) return false;
+        const savedDate = await ymdDb.input(
             tableName,
             "UPDATE_DATE",
             state.updatedAt || new Date().toISOString(),
             "Update date",
         );
-        return true;
+        return !!savedDate;
     } catch (_) {
         return false;
     }
+}
+
+// The saved installed commit, from the local file and/or the DB-mirrored
+// config. Either may be missing (ephemeral filesystem wiped the file, or
+// the DB was never written); when both exist and differ, the one with the
+// later timestamp wins, ties go to the DB copy (it survives restarts).
+function resolveSaved(localState, configLike) {
+    const local = localState?.commit
+        ? { commit: localState.commit, version: localState.version || null, updatedAt: localState.updatedAt || null, source: "local" }
+        : null;
+    const db = configLike?.UPDATE_COMMIT
+        ? { commit: configLike.UPDATE_COMMIT, version: localState?.version || null, updatedAt: configLike.UPDATE_DATE || null, source: "db" }
+        : null;
+    if (!local) return db;
+    if (!db || db.commit === local.commit) return local;
+    const localTime = Date.parse(local.updatedAt || "") || 0;
+    const dbTime = Date.parse(db.updatedAt || "") || 0;
+    return dbTime >= localTime ? db : local;
+}
+
+// Record a commit as installed: local state file + pending file (startup
+// promotion stays as a belt-and-braces path on persistent hosts) and the
+// DB mirror, retried. Call this BEFORE restarting after an update, and
+// when installed files already match latest. Returns { state, dbSaved }.
+async function recordInstalled(state, rootDir = DEFAULT_ROOT, ymdDb = null, tableName = null, opts = {}) {
+    const saved = writeState(state, rootDir);
+    try { writePending(state, rootDir); } catch (_) {}
+    let dbSaved = false;
+    const attempts = opts.attempts || 3;
+    const sleepImpl = opts.sleepImpl || ((ms) => new Promise((r) => setTimeout(r, ms)));
+    for (let i = 0; i < attempts && !dbSaved; i++) {
+        if (i) await sleepImpl(1000 * i);
+        dbSaved = await mirrorToDb(ymdDb, tableName, saved);
+    }
+    return { state: saved, dbSaved };
 }
 
 module.exports = {
@@ -201,4 +249,6 @@ module.exports = {
     fetchLatestCommit,
     fetchReleaseVersion,
     mirrorToDb,
+    resolveSaved,
+    recordInstalled,
 };

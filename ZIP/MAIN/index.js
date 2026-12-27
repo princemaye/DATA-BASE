@@ -756,35 +756,62 @@ async function princeMd(userName = "Princemaye", repoName = "DATA-BASE"){
             await ymd_db.startDB(dbData.tableName, dbData.key, client);
             console.log('⚙️ Config : 🎉 Loaded');
 
-            // Commit-aware update state: if .update just reinstalled core
-            // files, the pending commit is now installed — save it locally
-            // and mirror it to the database so the next .update can say
-            // "already up to date". Fresh deploy with no state: record the
-            // latest commit as installed. Best-effort, never blocks boot.
+            // Commit-aware update state. .update now saves the installed
+            // commit to the database before restarting (ephemeral hosts
+            // wipe local files on restart); this startup pass is the
+            // self-heal for every other path. Best-effort, never blocks boot.
             (async () => {
                 try {
                     const updateState = require("./lib/update-state");
                     const rootDir = __dirname;
                     const promoted = updateState.promotePending(rootDir);
-                    if (promoted) {
+                    if (promoted?.commit) {
                         console.log(`🔁 Update : ✅ Installed commit ${updateState.shortSha(promoted.commit)} saved`);
-                        await updateState.mirrorToDb(ymd_db, dbData.tableName, promoted);
+                        if (config.UPDATE_COMMIT !== promoted.commit) {
+                            await updateState.mirrorToDb(ymd_db, dbData.tableName, promoted);
+                        }
                         return;
                     }
-                    if (!updateState.readState(rootDir)?.commit && !config.UPDATE_COMMIT) {
-                        const [latestCommit, releaseVersionNow] = await Promise.all([
-                            updateState.fetchLatestCommit(userName, repoName),
-                            updateState.fetchReleaseVersion(userName, repoName),
-                        ]);
-                        if (latestCommit?.commit) {
-                            const state = updateState.writeState({
-                                commit: latestCommit.commit,
-                                version: releaseVersionNow || dbData.VERSION || null,
-                            }, rootDir);
-                            console.log(`🔁 Update : 📌 Recorded installed commit ${updateState.shortSha(state.commit)}`);
-                            await updateState.mirrorToDb(ymd_db, dbData.tableName, state);
+                    const saved = updateState.resolveSaved(
+                        updateState.readState(rootDir),
+                        config,
+                    );
+                    if (saved?.commit) {
+                        // Restore whichever copy is missing: local file after
+                        // an ephemeral restart, DB copy if it was never saved.
+                        if (saved.source === "db") {
+                            updateState.writeState(saved, rootDir);
+                        } else if (config.UPDATE_COMMIT !== saved.commit) {
+                            await updateState.mirrorToDb(ymd_db, dbData.tableName, saved);
                         }
+                        return;
                     }
+                    // No state anywhere (fresh deploy, or DB + local both
+                    // wiped): record latest only if the installed files
+                    // verifiably match it, so .update can say up to date
+                    // without reinstalling — and never falsely claim an old
+                    // install is current.
+                    let latestCommit = null;
+                    for (let i = 0; i < 3 && !latestCommit?.commit; i++) {
+                        if (i) await new Promise((r) => setTimeout(r, 5000 * i));
+                        latestCommit = await updateState.fetchLatestCommit(userName, repoName);
+                    }
+                    if (!latestCommit?.commit) return;
+                    const safeUpdate = require("./lib/safe-update");
+                    const installed = await safeUpdate.verifyInstalledFiles({
+                        user: userName, repo: repoName,
+                        commit: latestCommit.commit, rootDir,
+                    }).catch(() => null);
+                    if (!installed?.match) return;
+                    const releaseVersionNow = await updateState.fetchReleaseVersion(userName, repoName);
+                    const recorded = await updateState.recordInstalled(
+                        {
+                            commit: latestCommit.commit,
+                            version: releaseVersionNow || dbData.VERSION || null,
+                        },
+                        rootDir, ymd_db, dbData.tableName,
+                    );
+                    console.log(`🔁 Update : 📌 Recorded installed commit ${updateState.shortSha(recorded.state.commit)}${recorded.dbSaved ? " (saved to database)" : ""}`);
                 } catch (e) {
                     console.log("🔁 Update state save skipped:", e?.message);
                 }
@@ -3509,7 +3536,12 @@ if (typeof body === 'string' && body.startsWith("fch")) {
                         onProgress: (text) => conn.sendMessage(from, { text, edit: msg.key }).catch(() => {}),
                     });
                     if (latestCommit?.commit) {
-                        try { updateState.writePending({ commit: latestCommit.commit }, __dirname); } catch (_) {}
+                        // Save to DB before restart: ephemeral hosts wipe
+                        // local state files when the process restarts.
+                        await updateState.recordInstalled(
+                            { commit: latestCommit.commit },
+                            __dirname, ymd_db, dbData.tableName,
+                        ).catch(() => {});
                     }
                     await conn.sendMessage(from, { text: `✅ Update installed (${result.files} files). Restarting...`, edit: msg.key }).catch(() => {});
                     platformAwareRestart();

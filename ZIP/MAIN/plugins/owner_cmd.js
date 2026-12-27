@@ -2318,19 +2318,23 @@ cmd(
                 );
             }
 
-            // Installed commit: local state file first, then the copy
-            // mirrored in the database config.
-            let saved = updateState.readState(rootPath);
-            if (!saved?.commit && config.UPDATE_COMMIT) {
-                saved = {
-                    commit: config.UPDATE_COMMIT,
-                    version: saved?.version || null,
-                    updatedAt: config.UPDATE_DATE || saved?.updatedAt || null,
-                };
-            }
+            // Installed commit: local state file and/or the copy mirrored
+            // in the database config (the DB copy is the one that survives
+            // ephemeral-filesystem hosts wiping the local file on restart).
+            const saved = updateState.resolveSaved(
+                updateState.readState(rootPath),
+                config,
+            );
+            const dbTable = dbData.tableName || tableName;
 
             const decision = updateState.decideUpdate(saved, latest, force);
             if (decision.action === "up-to-date") {
+                // Self-heal whichever copy is missing/stale so the next
+                // check still says up to date after a restart/redeploy.
+                if (latest.commit && (config.UPDATE_COMMIT !== latest.commit || saved?.source !== "local")) {
+                    await updateState.recordInstalled(latest, rootPath, ymd_db, dbTable)
+                        .catch(() => {});
+                }
                 const when = saved?.updatedAt
                     ? `\n📅 Updated: ${String(saved.updatedAt).slice(0, 10)}`
                     : "";
@@ -2341,6 +2345,31 @@ cmd(
                     when +
                     "\n\nNo new update. Use *.update force* to reinstall anyway.",
                 );
+            }
+
+            // State missing/stale but files already at latest (fresh deploy
+            // or redeploy downloaded the newest core, ephemeral restart
+            // wiped the state file): record the commit, do not reinstall.
+            if (!force && latest.commit) {
+                const installed = await safeUpdate.verifyInstalledFiles({
+                    user: userName, repo: repoName,
+                    commit: latest.commit, rootDir: rootPath,
+                }).catch(() => null);
+                if (installed?.match) {
+                    const recorded = await updateState.recordInstalled(
+                        latest, rootPath, ymd_db, dbTable,
+                    ).catch(() => null);
+                    return await reply(
+                        "✅ *Already up to date*\n\n" +
+                        `🔖 Commit: ${updateState.shortSha(latest.commit)}\n` +
+                        `📦 Version: ${latest.version || dbData.VERSION || "?"}\n\n` +
+                        "Installed files already match the latest commit" +
+                        (recorded?.dbSaved
+                            ? "; commit saved to the database."
+                            : "; commit recorded locally (database save failed, will retry on startup).") +
+                        "\nNo reinstall needed. Use *.update force* to reinstall anyway.",
+                    );
+                }
             }
 
             const msg = await conn.sendMessage(from, {
@@ -2368,11 +2397,19 @@ cmd(
                 onProgress: progress,
             });
 
-            // Only now record what was installed; startup promotes it.
-            try {
-                updateState.writePending(latest, rootPath);
-            } catch (e) {
-                console.log("update pending save failed:", e?.message);
+            // Record what was installed NOW, in the database too, before
+            // restarting: on ephemeral-filesystem hosts the restart wipes
+            // the local state/pending files, so saving only after restart
+            // meant the commit was never saved and every .update
+            // reinstalled. Startup promotion remains as a backup path.
+            const recorded = await updateState.recordInstalled(
+                latest, rootPath, ymd_db, dbTable,
+            ).catch((e) => {
+                console.log("update state save failed:", e?.message);
+                return null;
+            });
+            if (latest.commit && !recorded?.dbSaved) {
+                console.log("⚠️ Update commit could not be saved to the database; startup will retry.");
             }
 
             progress(

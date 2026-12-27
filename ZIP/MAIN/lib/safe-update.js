@@ -265,6 +265,47 @@ async function performSafeUpdate({ user, repo, commit, rootDir, onProgress, fetc
     }
 }
 
+// Do the installed core files already match the manifest at `commit`?
+// Used when saved state is missing/stale but the files on disk are already
+// the latest (fresh deploy / redeploy downloaded the newest core): the
+// caller records the commit instead of reinstalling everything.
+// logger.js is skipped: deployer and source loggers intentionally differ.
+async function verifyInstalledFiles({ user, repo, commit, rootDir, fetchImpl, sleepImpl } = {}) {
+    const root = rootDir || path.join(__dirname, "..");
+    const files = await fetchManifest(user, repo, commit, { fetchImpl, sleepImpl });
+    const mismatched = [];
+    let checked = 0;
+    for (const file of files) {
+        if (file.path === "logger.js") continue;
+        checked++;
+        let buf;
+        try {
+            buf = fs.readFileSync(path.join(root, file.path));
+        } catch (_) {
+            mismatched.push(file.path);
+            continue;
+        }
+        if (typeof file.size === "number" && buf.length !== file.size) {
+            mismatched.push(file.path);
+        } else if (file.sha && gitBlobSha(buf) !== file.sha) {
+            mismatched.push(file.path);
+        }
+    }
+    // Extra core .js files the update does not ship mean this is not
+    // exactly the latest core (a swap would remove them).
+    const shipped = new Set(files.map((f) => f.path));
+    for (const dir of ["lib", "plugins"]) {
+        let names = [];
+        try { names = fs.readdirSync(path.join(root, dir)); } catch (_) {}
+        for (const name of names) {
+            if (name.endsWith(".js") && !shipped.has(`${dir}/${name}`)) {
+                mismatched.push(`${dir}/${name} (extra)`);
+            }
+        }
+    }
+    return { match: mismatched.length === 0, checked, mismatched };
+}
+
 function describeError(error) {
     if (error instanceof UpdateError) return `[${error.stage}] ${error.message}`;
     return error?.message || String(error);
@@ -281,5 +322,6 @@ module.exports = {
     syntaxCheck,
     swapCore,
     performSafeUpdate,
+    verifyInstalledFiles,
     describeError,
 };
