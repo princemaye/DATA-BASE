@@ -5,6 +5,9 @@ const { cmd } = require("../command");
 const config = require("../config");
 const axios = require("axios");
 const { PRINCE_API_KEY } = require("../lib/prince-api");
+const { PRESETS: IDE_PRESETS, parseIdeLyricsArgs, menuText: ideMenuText, encodePayload: ideEncode, decodePayload: ideDecode } = require("../lib/ide-lyrics-menu");
+let storenumrepdata = null;
+try { ({ storenumrepdata } = require("../lib/numreply-db")); } catch (_) {}
 const { uploadToCatbox } = require("../lib/functions");
 const fs = require("fs");
 const os = require("os");
@@ -392,59 +395,103 @@ cmd({
 
 
 // ============================= IDE LYRICS =============================
-// Song name -> lyrics typed as code in a dark IDE video, synced to music.
+// Song name -> menu (orientation / language / style, reply a number),
+// or direct option tokens -> lyrics typed as code, synced to music.
+// Default design is the first one: plain typing.
+async function renderIdeLyrics(conn, mek, m, from, reply, opts) {
+    const { title, artist, duration, orientation, language, style } = opts;
+    await reply(`💻 Making your IDE lyrics video for *${title}*... takes a minute, please wait.`);
+    try { await m.react("⏳"); } catch (_) {}
+    const result = await princeApi("/tools/ide-lyrics", {
+        title,
+        artist: artist || undefined,
+        duration,
+        orientation,
+        language,
+        style,
+    }, GEN_TIMEOUT);
+    const videoUrl = result?.video_url || result?.url;
+    if (!videoUrl) throw new Error("API returned no video");
+    try { await m.react("✅"); } catch (_) {}
+    const caption = `💻 *${result.title || title}*${result.artist ? ` — ${result.artist}` : ""} (${Math.round(result.duration || duration)}s)\n> ${config.FOOTER}`;
+    await conn.sendMessage(from, { video: { url: videoUrl }, caption }, { quoted: mek });
+    const fileName = `${(result.title || title).replace(/[^\w -]/g, "").trim() || "ide-lyrics"}-ide-lyrics.mp4`;
+    return conn.sendMessage(from, {
+        document: { url: videoUrl },
+        mimetype: "video/mp4",
+        fileName,
+    }, { quoted: mek });
+}
+
 cmd({
     pattern: "idelyrics",
     alias: ["idelyric", "codelyrics", "lyricscode"],
     react: "💻",
     desc: "IDE lyrics video: song lyrics typed as code, synced to the music",
     category: "convert",
-    use: "idelyrics [pro|typing|autocomplete|error|python] <song> | <artist>",
+    use: "idelyrics <song> | <artist>",
     filename: __filename
-}, async (conn, mek, m, { from, q, reply }) => {
+}, async (conn, mek, m, { from, q, reply, prefix }) => {
     try {
-        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nStyles (pro is default, smooth + attractive):\nidelyrics pro Shape of You | Ed Sheeran\nidelyrics python Shape of You | Ed Sheeran\nStyles: pro, typing, autocomplete, error, python\n\nArtist is optional. Add seconds for length:\nidelyrics 30 Shape of You | Ed Sheeran");
-        let duration = 60;
-        let style = "pro";
-        let query = q.trim();
-        // Accept style and/or seconds in any order before the song name.
-        for (let n = 0; n < 2; n++) {
-            const styleLead = query.match(/^(?:style=)?(pro|typing|autocomplete|error|python)\s+(.+)$/is);
-            if (styleLead) { style = styleLead[1].toLowerCase(); query = styleLead[2].trim(); continue; }
-            const lead = query.match(/^(\d{1,3})\s*s?\s+(.+)$/is);
-            if (lead && parseInt(lead[1], 10) >= 15 && parseInt(lead[1], 10) <= 120) {
-                duration = parseInt(lead[1], 10);
-                query = lead[2].trim(); continue;
-            }
-            break;
-        }
-        const [titlePart, artistPart] = query.split("|").map((part) => part.trim());
+        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nA menu will show: reply with a number to choose portrait/landscape, programming language and style.\n\nDirect (no menu):\nidelyrics landscape python typing Shape of You | Ed Sheeran\nidelyrics 30 portrait js Shape of You | Ed Sheeran\nLanguages: js, ts, python, rust, java, cpp\nStyles: typing (first design), autocomplete, error, black, pro");
+        const parsed = parseIdeLyricsArgs(q);
+        const [titlePart, artistPart] = parsed.query.split("|").map((part) => part.trim());
         if (!titlePart) return reply("💻 Give me a song name.\nExample: idelyrics Shape of You | Ed Sheeran");
-        await reply(`💻 Making your IDE lyrics video for *${titlePart}*... takes a minute, please wait.`);
-        await m.react("⏳");
-        const result = await princeApi("/tools/ide-lyrics", {
-            title: titlePart,
-            artist: artistPart || undefined,
-            duration,
-            style,
-        }, GEN_TIMEOUT);
-        const videoUrl = result?.video_url || result?.url;
-        if (!videoUrl) throw new Error("API returned no video");
-        await m.react("✅");
-        const caption = `💻 *${result.title || titlePart}*${result.artist ? ` — ${result.artist}` : ""} (${Math.round(result.duration || duration)}s)\n> ${config.FOOTER}`;
-        await conn.sendMessage(from, { video: { url: videoUrl }, caption }, { quoted: mek });
-        const fileName = `${(result.title || titlePart).replace(/[^\w -]/g, "").trim() || "ide-lyrics"}-ide-lyrics.mp4`;
-        return conn.sendMessage(from, {
-            document: { url: videoUrl },
-            mimetype: "video/mp4",
-            fileName,
+        if (parsed.direct) {
+            return await renderIdeLyrics(conn, mek, m, from, reply, {
+                title: titlePart, artist: artistPart,
+                duration: parsed.duration, orientation: parsed.orientation,
+                language: parsed.language, style: parsed.style,
+            });
+        }
+        // Menu: reply to this message with a number.
+        const sentMsg = await conn.sendMessage(from, {
+            text: ideMenuText(titlePart, artistPart, config.FOOTER),
         }, { quoted: mek });
+        if (storenumrepdata && sentMsg?.key) {
+            const numrep = IDE_PRESETS.map((preset) => {
+                const payload = ideEncode({
+                    title: titlePart, artist: artistPart || "",
+                    duration: parsed.duration,
+                    orientation: preset.orientation,
+                    language: preset.language,
+                    style: preset.style,
+                });
+                return `${prefix || ""}idelyrics_dl ${payload}`;
+            });
+            await storenumrepdata({ key: sentMsg.key, numrep, method: "nondecimal" });
+        }
+        return sentMsg;
     } catch (e) {
         console.error("idelyrics error:", e.message);
         try { await m.react("❌"); } catch (_) {}
         return reply(`❌ Failed: ${apiError(e)}`);
     }
 });
+
+cmd({
+    pattern: "idelyrics_dl",
+    react: "💻",
+    dontAddCommandList: true,
+    filename: __filename
+}, async (conn, mek, m, { from, q, reply }) => {
+    try {
+        const opts = ideDecode(q);
+        if (!opts?.title) return reply("💻 That menu choice expired. Send idelyrics <song> again.");
+        return await renderIdeLyrics(conn, mek, m, from, reply, {
+            title: opts.title, artist: opts.artist,
+            duration: opts.duration || 60,
+            orientation: opts.orientation || "portrait",
+            language: opts.language || "js",
+            style: opts.style || "typing",
+        });
+    } catch (e) {
+        console.error("idelyrics_dl error:", e.message);
+        try { await m.react("❌"); } catch (_) {}
+        return reply(`❌ Failed: ${apiError(e)}`);
+    }
+});
+
 
 // ============================= NEWS / OCR / VOICES =============================
 const NEWS_CATEGORIES = ["world", "africa", "technology", "football", "sports",
