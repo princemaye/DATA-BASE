@@ -12,10 +12,12 @@
 // an ffmpeg with libx264.
 //
 // Those are heavy/native, so they are NOT core dependencies: they are
-// installed on demand the first time the owner turns anticall video on,
-// and every failure path falls back to reject + send the saved clip as
-// a normal video message. The bot never claims in-call playback unless
-// the VoIP manager actually loaded on this socket.
+// installed on demand the first time the owner turns anticall video on.
+// Every failure path is silent for the caller: reject (or ignore) and
+// send NOTHING back — no clip, no "calls not accepted" message, even
+// if the caller hangs up first. Diagnostics stay owner-side only
+// (`anticall status` / logs). The bot never claims in-call playback
+// unless the VoIP manager actually loaded on this socket.
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
@@ -205,7 +207,7 @@ function runFfmpeg(args, options = {}) {
 
 // Transcode the saved clip once to the call profile and derive the
 // passthrough files the call actually plays:
-//   clip.mp4  optimized MP4 (fallback video message + source of truth)
+//   clip.mp4  optimized MP4 (source of truth for in-call playback)
 //   clip.h264 Annex-B Constrained Baseline, IDR every 1s, SPS/PPS
 //             repeated — fed to baileys-voip as VideoStreamType.H264
 //   clip.pcm  s16le mono 16 kHz — fed as StreamType.Raw
@@ -654,7 +656,7 @@ function formatVideoOn(meta, voipAvailable, reason, dbSaved) {
         return head + 'Incoming video calls will be answered and play it inside the call.';
     }
     const why = reason ? ` Reason: ${String(reason).replace(/\s+/g, ' ').slice(0, 220)}` : '';
-    return head + 'Incoming video calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys, so the clip is delivered as a video message.' + why;
+    return head + 'Incoming video calls will be rejected silently (nothing sent to the caller) — in-call playback could not load on this host/Baileys.' + why;
 }
 
 function formatAudioOn(meta, voipAvailable, reason, dbSaved) {
@@ -662,7 +664,7 @@ function formatAudioOn(meta, voipAvailable, reason, dbSaved) {
     const head = `✅ Anti-Call *audio ON* — auto-detected audio, clip saved${secs ? ` (${secs}s)` : ''}${dbSaved ? ' to database' : ''}. `;
     if (voipAvailable) return head + 'Incoming audio calls will be answered and play it inside the call.';
     const why = reason ? ` Reason: ${String(reason).replace(/\s+/g, ' ').slice(0, 220)}` : '';
-    return head + 'Incoming audio calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys.' + why;
+    return head + 'Incoming audio calls will be rejected silently (nothing sent to the caller) — in-call playback could not load on this host/Baileys.' + why;
 }
 
 function parseAnticallArgs(q) {
@@ -733,7 +735,7 @@ function lastCallAttempt() { return lastAttempt; }
 
 // A call is "claimed" once the VoIP manager's incoming handler (or an
 // accept/reject decision) has taken ownership of it. The index.js
-// 'call' watchdog waits for this before falling back to reject+clip,
+// 'call' watchdog waits for this before falling back to a silent reject,
 // so a manager that never sees the offer cannot leave calls ringing.
 function markClaimed(id, stage) {
     if (id) recordAttempt({ id, stage: stage || 'claimed-by-voip' });
@@ -1235,22 +1237,11 @@ async function handleVoipIncoming(offer, config, options = {}) {
             acceptMs: Date.now() - acceptStarted,
             relayDialer: lastRelay?.dialer, relayAttempts: lastRelay?.attempts,
         });
-        // Fallback so the caller still gets the clip: reject (best
-        // effort — the engine may already have consumed the offer)
-        // and send the saved clip as a video message.
+        // Silent fallback: reject best-effort (the engine may already
+        // have consumed the offer, or the caller already hung up) and
+        // send NOTHING to the caller — no clip, no message. The
+        // reason is recorded above for `anticall status` only.
         await offer.reject().catch(() => {});
-        const conn = options.conn;
-        if (conn && base.from && typeof conn.sendMessage === 'function' && clip) {
-            await conn.sendMessage(base.from, videoMode ? {
-                video: fs.readFileSync(clip.path),
-                mimetype: clip.mimetype || 'video/mp4',
-                caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
-            } : {
-                audio: fs.readFileSync(clip.path),
-                mimetype: clip.mimetype || 'audio/mp4',
-                caption: '📞 *Anti-Call*\nAudio calls are not accepted here.',
-            }).catch(() => {});
-        }
         return { action: 'accept-failed', reason, attemptNumber, coldStart: base.coldStart, acceptAttempts };
     }
     recordAttempt({
@@ -1314,17 +1305,18 @@ async function handleVoipIncoming(offer, config, options = {}) {
     return { action: videoMode ? 'answered-video' : 'answered-audio', size: videoMode ? size : undefined, seconds: clip.seconds || 30, hangupMs, attemptNumber, coldStart: base.coldStart, acceptAttempts };
 }
 
-// ── Fallback: reject + send clip ─────────────────────────────────────
+// ── Fallback: silent reject ──────────────────────────────────────────
+// No VoIP answer possible (stack not loaded, manager never claimed the
+// offer, plain anticall on): reject the call and send NOTHING to the
+// caller — no clip, no "calls not accepted" text, even when the
+// caller hangs up before/during handling (non-offer events ignored).
+// Optional block action and owner diagnostics (recordAttempt) remain.
 async function handleCallEvent(conn, call, config, options = {}) {
     if (!call || call.status !== 'offer') return { action: 'ignored' };
     if (!isOn(config, 'ANTI_CALL')) return { action: 'ignored' };
     const callerJid = call.from || call.chatId;
     const isVideo = !!call.isVideo;
     const isGroup = !!call.isGroup;
-    const clip = (options.loadClip || loadClip)(options.rootDir);
-    const audioClip = (options.loadAudioClip || loadAudioClip)(options.rootDir);
-    const videoMode = isOn(config, 'ANTI_CALL_VIDEO') && isVideo && !isGroup && clip;
-    const audioMode = isOn(config, 'ANTI_CALL_AUDIO') && !isVideo && !isGroup && audioClip;
     recordAttempt({
         id: call.id, from: callerJid, isVideo, isGroup,
         stage: 'fallback-reject', reason: options.reason,
@@ -1337,23 +1329,6 @@ async function handleCallEvent(conn, call, config, options = {}) {
         await conn.updateBlockStatus(callerJid, 'block').catch(() => {});
     }
 
-    if (videoMode || audioMode) {
-        try {
-            await conn.sendMessage(callerJid, videoMode ? {
-                video: fs.readFileSync(clip.path),
-                mimetype: clip.mimetype || 'video/mp4',
-                caption: '📞 *Anti-Call*\nVideo calls are not accepted here.',
-            } : {
-                audio: fs.readFileSync(audioClip.path),
-                mimetype: audioClip.mimetype || 'audio/mp4',
-                caption: '📞 *Anti-Call*\nAudio calls are not accepted here.',
-            });
-            return { action: 'rejected-sent-clip' };
-        } catch (_) { /* fall through to text */ }
-    }
-    await conn.sendMessage(callerJid, {
-        text: `📞 *Call Rejected*\n\n⚠️ *Anti-call protection is active*\n🚫 Your call has been automatically rejected\n📞 Type: ${isGroup ? 'Group' : 'Individual'} ${isVideo ? 'Video' : 'Audio'}\n⏰ Time: ${new Date().toLocaleString()}\n\n_This is an automated message_`,
-    }).catch(() => {});
     return { action: 'rejected' };
 }
 

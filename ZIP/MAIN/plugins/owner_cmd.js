@@ -3430,8 +3430,8 @@ chatManageCmd({
 // Reply to a video with "anticall video": clip is auto-detected
 // (duration/orientation/size), saved, and incoming video calls are
 // answered with it playing inside the call when the optional VoIP
-// stack loads on this host; otherwise the call is rejected and the
-// clip is sent as a video message. See lib/anticall.js.
+// stack loads on this host; otherwise the call is rejected silently
+// and nothing is sent to the caller. See lib/anticall.js.
 cmd(
     {
         pattern: "anticall",
@@ -3492,7 +3492,7 @@ cmd(
                     `💾 *Saved video:* ${clip ? `yes${anticall.clipSummary(clip)}${clip.optimized ? ` · optimized ${clip.optimized.width}x${clip.optimized.height} ${clip.optimized.fps}fps` : " · optimizing…"}` : "none — reply a video with " + p + "anticall video"}\n` +
                     `💾 *Saved audio:* ${audioClip ? `yes (${audioClip.seconds}s)` : "none — reply audio/voice with " + p + "anticall audio"}\n` +
                     `🗄️ *Database:* ${db.status}${db.bytes ? ` (${(db.bytes / 1024).toFixed(0)}KB)` : ""}${db.reason ? ` — ${db.reason}` : ""} — clips survive update/redeploy\n` +
-                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"}${anticall.voipState(conn).warmed ? ", warmed" : ""})` : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}\n` +
+                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? `ready (dialer: ${anticall.voipState(conn).dialer || "default"}${anticall.voipState(conn).warmed ? ", warmed" : ""})` : `not loaded — ${anticall.voipState(conn).reason || "calls rejected silently"}`}\n` +
                     `📞 *Last call:* ${anticall.formatLastAttempt()}`,
                 );
             }

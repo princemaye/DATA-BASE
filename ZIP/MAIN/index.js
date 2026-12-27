@@ -3571,14 +3571,14 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 // mode is on and the optional baileys-voip stack loads, its manager
 // answers video calls and plays the saved clip inside the call; the
 // 'call' event below is then skipped so calls are not also rejected.
-// Otherwise: reject + send the saved clip (video mode) or a notice.
+// Otherwise: reject silently — nothing is ever sent to the caller.
 const anticall = require('./lib/anticall');
 const startAnticallVoip = () => {
     if (String(config.ANTI_CALL_VIDEO).toLowerCase() !== 'true'
         && String(config.ANTI_CALL_AUDIO).toLowerCase() !== 'true') return;
     if (anticall.voipActive(conn)) return;
     // Background: installs the optional VoIP stack if a redeploy wiped
-    // node_modules; calls fall back to reject+clip until it is ready.
+    // node_modules; calls are rejected silently until it is ready.
     anticall.ensureVoipWithInstall(conn, config)
         .then((voip) => console.log(`[anticall] clip mode on, in-call playback ${voip.active ? `ready (dialer: ${voip.dialer})` : 'unavailable: ' + voip.reason}`))
         .catch((e) => console.log('[anticall] voip setup failed:', e.message || e));
@@ -3615,7 +3615,7 @@ conn.ev.on('call', async (calls) => {
             // give it a few seconds to claim the offer. If it never
             // does (manager not attached to this socket, ingest
             // failure, still loading after a reconnect), fall back to
-            // reject + clip instead of leaving the call ringing —
+            // a silent reject instead of leaving the call ringing —
             // and record why, for `anticall status`.
             const videoMode = String(config.ANTI_CALL).toLowerCase() === 'true'
                 && (String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true'
@@ -3633,7 +3633,7 @@ conn.ev.on('call', async (calls) => {
                 const claimed = await anticall.waitForClaim(call.id,
                     anticall.voipActive(conn) ? 6000 : 20000);
                 if (claimed) continue; // manager owns it: answering/rejecting
-                console.log('[anticall] voip manager never claimed the offer, falling back to reject + clip');
+                console.log('[anticall] voip manager never claimed the offer, falling back to silent reject');
                 const result = await anticall.handleCallEvent(conn, call, config, {
                     reason: 'voip manager never claimed the offer (not attached to this socket or ingest failed)',
                 });
