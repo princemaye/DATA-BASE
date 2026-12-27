@@ -6,7 +6,7 @@ const {getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, sleep, f
 const fg = require('api-dylux');
 const DY_SCRAP = require('@dark-yasiya/scrap');
 const dy_scrap = new DY_SCRAP();
-const { tiktok, ytmp3_v2, fbdownload, ytmp4_v2, mediaFire, apkSearch, apkDownload, twitter, xvideosSearch, allInOneInfo, allInOneDownload } = require("../lib/scraper");
+const { tiktok, ytmp3_v2, fbdownload, ytmp4_v2, mediaFire, apkSearch, apkDownload, twitter, xvideosSearch } = require("../lib/scraper");
 const { storenumrepdata } = require('../lib/numreply-db')
 const deneth = require('denethdev-ytmp3');
 const { igdl } = require('ruhend-scraper')
@@ -1308,93 +1308,108 @@ cmd({
 });
 
 //============================ ALL IN ONE ============================
+// Prince API all-in-one: any social link, one call, direct send (no menu).
+async function downloadAllFromPrinceApi(url, quality = 720) {
+    const response = await axios.get('https://api.princetechn.com/api/downloader/all', {
+        params: { apikey: PRINCE_API_KEY, url, quality, host: 'auto' },
+        timeout: 600000,
+        validateStatus: () => true,
+    });
+    const data = response.data;
+    const result = data?.result;
+    if (response.status < 200 || response.status >= 300 || !data?.success || !result?.download_url) {
+        throw new Error(data?.message || `HTTP ${response.status}`);
+    }
+    return result;
+}
+
+function createAllMediaOpener(sourceUrl, initialDownloadUrl) {
+    let downloadUrl = initialDownloadUrl;
+    return {
+        get downloadUrl() { return downloadUrl; },
+        async open() {
+            try {
+                return await openMediaStream(downloadUrl);
+            } catch (error) {
+                error.response?.data?.destroy?.();
+                if (![403, 404, 410].includes(error?.response?.status)) throw error;
+                const refreshed = await downloadAllFromPrinceApi(sourceUrl);
+                downloadUrl = refreshed.download_url;
+                return openMediaStream(downloadUrl);
+            }
+        },
+    };
+}
+
+async function sendAllInOne(conn, m, mek, from, reply, rawUrl) {
+    const url = String(rawUrl || '').match(/https?:\/\/\S+/)?.[0];
+    if (!url) return await reply(needUrl, "🌐");
+    await m.react("⏳");
+    const result = await downloadAllFromPrinceApi(url);
+    const title = (result.title || 'Download').replace(/[<>:"/\\|?*]/g, '').substring(0, 100) || 'Download';
+    const ext = (result.ext || 'mp4').toLowerCase();
+    const mimetype = mime.lookup(ext) || 'application/octet-stream';
+    const caption = `${title}\n\n> ${config.FOOTER}`;
+    const media = createAllMediaOpener(url, result.download_url);
+    const isVideo = ['mp4', 'mov', 'webm', 'mkv'].includes(ext);
+    const isAudio = ['mp3', 'm4a', 'ogg', 'opus', 'wav'].includes(ext);
+
+    const first = await media.open();
+    await m.react("⬆️");
+    const large = first.contentLength > 64 * 1024 * 1024 || (result.duration && result.duration > 1200);
+    if (isVideo && !large && ext === 'mp4') {
+        await sendStreamed(conn, from, { video: { stream: first.stream }, caption }, mek);
+        try {
+            const second = await media.open();
+            await sendStreamed(conn, from, { document: { stream: second.stream }, fileName: `${title}.mp4`, mimetype: 'video/mp4', caption }, mek);
+        } catch (docError) {
+            console.log(docError);
+            await reply("⚠️ Video sent, but the document copy failed.", "⚠️");
+        }
+    } else if (isAudio) {
+        await sendStreamed(conn, from, { audio: { stream: first.stream }, mimetype, ptt: false }, mek);
+        try {
+            const second = await media.open();
+            await sendStreamed(conn, from, { document: { stream: second.stream }, fileName: `${title}.${ext}`, mimetype, caption }, mek);
+        } catch (docError) {
+            console.log(docError);
+        }
+    } else {
+        await sendStreamed(conn, from, { document: { stream: first.stream }, fileName: `${title}.${ext}`, mimetype, caption }, mek);
+        if (large) await reply("📄 Sent as document only (large file).", "📄");
+    }
+    await m.react("✅");
+}
+
 cmd({
     pattern: "allinone",
-    alias: ["all", "aio", "alldown"],
+    alias: ["alldl", "aio", "alldown"],
     react: "🛰️",
-    desc: "Download",
+    desc: "Download from almost any social link",
     category: "download",
-    use: "allinone <url>",
+    use: "alldl <url>",
     filename: __filename
-}, async (conn, m, mek, { from, q, reply, prefix }) => {
+}, async (conn, m, mek, { from, q, reply }) => {
     try {
-        if (!q || !isUrl(q)) {
-            return await reply(needUrl, "🌐");
-        }
-
-        const response = await allInOneInfo(q);
-        const data = response?.data?.info;
-        const formats = response?.data?.formats;
-
-        if (!data || formats.length === 0) return await reply(notFoundMg, "🚫");
-
-        const numrep = [];
-
-        let info = ` *${getBotName() || "PRINCE-MDX"} 𝖠𝖫𝖫 𝖨𝖭 𝖮𝖭𝖤 𝖣𝖮𝖶𝖭𝖫𝖮𝖠𝖣𝖤𝖱*\n\n📹 *Title:* ${data.title || "Unknown"}\n *Available Formats:*\n\n`;
-
-        for (let v = 0; v < formats.length; v++) {
-            info += `🎞️ *${formatNumber(v + 1)}.* ${formats[v].label} - \`${formats[v].ext}\`\n`;
-            numrep.push(`${prefix}all_dl ${q}🚀${formats[v].format_id}🚀${formats[v].ext}🚀${data.title}🚀${formats[v].lable}🚀${data.thumbnails?.[0]?.url || config.LOGO}`);
-        }
-
-        info += `\n\n${config.FOOTER}`;
-
-        const sentMsg = await conn.sendMessage(from, { text: info
-        }, { quoted: mek });
-
-        const messageKey = sentMsg.key;
-        await conn.sendMessage(from, { react: { text: '🚀', key: messageKey } });
-
-        await storenumrepdata({
-            key: messageKey,
-            numrep,
-            method: 'nondecimal'
-        });
-
+        await sendAllInOne(conn, m, mek, from, reply, q);
     } catch (e) {
         console.error(e);
-        await reply(errorMg, "❌");
+        await reply(`❌ ${e?.message || errorMg}`, "❌");
     }
 });
 
+// Legacy num-reply target from the old menu version: delegate to direct send.
 cmd({
-    pattern: "all_dl",    
+    pattern: "all_dl",
     react: "🧲",
     dontAddCommandList: true,
     filename: __filename
 }, async (conn, m, mek, { from, q, reply }) => {
     try {
-        if (!q) return await reply(notFoundMg);
-
-        const [url = '', format_id = '', ext = '', title = '', format = '', image = config.LOGO] = q.split('🚀');
-
-        const dlData = await allInOneDownload(url, format_id);
-        const downloadUrl = dlData?.data?.downloadUrl;
-
-        if (!downloadUrl) {
-            return await reply(downUrlNotfound, "🛑");
-        }
-
-        const mimetype = mime.lookup(ext) || 'application/octet-stream';
-
-        const rawBuffer = await getThumbnailFromUrl(image);
-        const thumbnailBuffer = await resizeThumbnail(rawBuffer);
-        const caption = `🎬 *${title}*\n\n🧩 *Format:* ${format || format_id} (${ext})\n\n${config.FOOTER}`;
-
-        await m.react('📤');
-
-        await conn.sendMessage(from, { document: { url: downloadUrl },
-            jpegThumbnail: thumbnailBuffer,
-            mimetype: mimetype,
-            fileName: `${title}.${ext}`,
-            caption
-        }, { quoted: mek });
-
-        await m.react('✅');
-
+        await sendAllInOne(conn, m, mek, from, reply, String(q || '').split('🚀')[0]);
     } catch (e) {
         console.error(e);
-        await reply(errorMg, "❌");
+        await reply(`❌ ${e?.message || errorMg}`, "❌");
     }
 });
 
