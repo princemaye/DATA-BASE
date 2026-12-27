@@ -321,7 +321,13 @@ config.TWITTER_DETAILS_MESSAGE = get.TWITTER_DETAILS_MESSAGE || "default";
     config.ASSISTANT_ONLY_ME = get.ASSISTANT_ONLY_ME && typeof get.ASSISTANT_ONLY_ME === 'object' && !Array.isArray(get.ASSISTANT_ONLY_ME) ? get.ASSISTANT_ONLY_ME : {};
     config.ASSISTANT_DISABLED_CHATS = Array.isArray(get.ASSISTANT_DISABLED_CHATS) ? get.ASSISTANT_DISABLED_CHATS : [];
     config.ASSISTANT_PRIVATE_CHATS = Array.isArray(get.ASSISTANT_PRIVATE_CHATS) ? get.ASSISTANT_PRIVATE_CHATS : [];
-    config.AUTO_ALLDL_GLOBAL = get.AUTO_ALLDL_GLOBAL || "false";
+    // Legacy global auto-download was removed (per-chat only): ignore any
+    // saved true value and migrate it to "false" in the DB.
+    config.AUTO_ALLDL_GLOBAL = "false";
+    if (String(get.AUTO_ALLDL_GLOBAL).toLowerCase() === "true") {
+        try { await this.input(path, "AUTO_ALLDL_GLOBAL", "false", "Remove global auto download"); } catch (_) {}
+        config.AUTO_ALLDL_GLOBAL = "false";
+    }
     config.AUTO_ALLDL_CHATS = Array.isArray(get.AUTO_ALLDL_CHATS) ? get.AUTO_ALLDL_CHATS : [];
     config.AUTO_ALLDL_DISABLED_CHATS = Array.isArray(get.AUTO_ALLDL_DISABLED_CHATS) ? get.AUTO_ALLDL_DISABLED_CHATS : [];
     config.UPDATE_COMMIT = get.UPDATE_COMMIT || "";

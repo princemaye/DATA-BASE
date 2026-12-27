@@ -1,12 +1,12 @@
-// Auto all-in-one downloader: when enabled for a chat (or globally),
-// a social video link sent WITHOUT any command is downloaded and sent
-// back directly, same as `alldl <link>`. Default OFF everywhere; the
-// owner enables it per chat (`alldl auto on`) or for all chats
-// (`alldl auto all on`, also in the .setting menu). A per-chat OFF
-// always wins over the global ON.
+// Auto all-in-one downloader: when enabled for a chat, a social video
+// link sent WITHOUT any command is downloaded and sent back directly,
+// same as `alldl <link>`. Default OFF everywhere; the owner enables it
+// per chat/group only (`alldl auto on` in that chat). There is NO
+// global/all-chats mode: a link in a private chat the owner did not
+// activate never auto-downloads. Any legacy AUTO_ALLDL_GLOBAL flag in
+// the DB is ignored here and migrated to "false" on config load.
 //
 // State lives in the bot DB config:
-//   AUTO_ALLDL_GLOBAL          "true" | "false"
 //   AUTO_ALLDL_CHATS           [chatJid, ...]  explicitly enabled
 //   AUTO_ALLDL_DISABLED_CHATS  [chatJid, ...]  explicitly disabled
 
@@ -48,7 +48,6 @@ function extractSupportedLink(body) {
 }
 
 const asList = (v) => (Array.isArray(v) ? v : []);
-const isTrue = (v) => v === true || String(v).toLowerCase() === 'true';
 
 // Chat JIDs arrive in more than one form for the same chat: phone JID
 // (123@s.whatsapp.net, sometimes with a :device suffix) vs LID
@@ -72,8 +71,7 @@ function isAutoAlldlEnabled(config, chatId, altChatId) {
     const disabled = asList(config?.AUTO_ALLDL_DISABLED_CHATS).map(normalizeChatId);
     if (aliases.some((a) => disabled.includes(a))) return false;
     const enabled = asList(config?.AUTO_ALLDL_CHATS).map(normalizeChatId);
-    if (aliases.some((a) => enabled.includes(a))) return true;
-    return isTrue(config?.AUTO_ALLDL_GLOBAL);
+    return aliases.some((a) => enabled.includes(a));
 }
 
 // Loop guard for owner-sent (fromMe) links: the owner typing/pasting a
@@ -95,12 +93,9 @@ function isBotSentMessage(mek, body) {
     return type !== 'conversation' && type !== 'extendedTextMessage';
 }
 
-// Returns the config patches for a toggle, or null for status/unknown.
-// scope: 'chat' | 'global'; turnOn: boolean.
+// Returns the config patches for a per-chat toggle. turnOn: boolean.
+// Also clears any legacy global flag so it can never linger in the DB.
 function autoAlldlPatch(config, chatId, scope, turnOn, altChatId) {
-    if (scope === 'global') {
-        return { AUTO_ALLDL_GLOBAL: turnOn ? 'true' : 'false' };
-    }
     // Save every alias form of this chat so a later link arriving under
     // the LID form still matches a toggle saved under the phone form.
     const aliases = chatIdAliases(chatId, altChatId);
@@ -108,31 +103,29 @@ function autoAlldlPatch(config, chatId, scope, turnOn, altChatId) {
     const disabled = asList(config?.AUTO_ALLDL_DISABLED_CHATS).map(normalizeChatId);
     if (turnOn) {
         return {
+            AUTO_ALLDL_GLOBAL: 'false',
             AUTO_ALLDL_CHATS: [...new Set([...enabled, ...aliases])],
             AUTO_ALLDL_DISABLED_CHATS: disabled.filter((c) => !aliases.includes(c)),
         };
     }
     return {
+        AUTO_ALLDL_GLOBAL: 'false',
         AUTO_ALLDL_CHATS: enabled.filter((c) => !aliases.includes(c)),
         AUTO_ALLDL_DISABLED_CHATS: [...new Set([...disabled, ...aliases])],
     };
 }
 
 // Parse `alldl auto ...` arguments:
-//   auto on|off          this chat
-//   auto all on|off      every chat (global)
+//   auto on|off          this chat only
 //   auto | auto status   status
+//   auto all ...         removed (per-chat only) -> usage
 // Returns null when it is not an auto command (normal download).
 function parseAutoAlldlArgs(q) {
     const parts = String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (parts[0] !== 'auto') return null;
     const rest = parts.slice(1);
     if (!rest.length || rest[0] === 'status') return { action: 'status' };
-    if (rest[0] === 'all' || rest[0] === 'global') {
-        if (rest[1] === 'on' || rest[1] === 'enable') return { action: 'toggle', scope: 'global', turnOn: true };
-        if (rest[1] === 'off' || rest[1] === 'disable') return { action: 'toggle', scope: 'global', turnOn: false };
-        return { action: 'usage' };
-    }
+    if (rest[0] === 'all' || rest[0] === 'global') return { action: 'usage' };
     if (rest[0] === 'on' || rest[0] === 'enable') return { action: 'toggle', scope: 'chat', turnOn: true };
     if (rest[0] === 'off' || rest[0] === 'disable') return { action: 'toggle', scope: 'chat', turnOn: false };
     return { action: 'usage' };

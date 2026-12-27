@@ -1384,21 +1384,19 @@ async function sendAllInOne(conn, m, mek, from, reply, rawUrl, { silent = false 
     await m.react("✅");
 }
 
-// `alldl auto on/off` (this chat), `alldl auto all on/off` (every
-// chat), `alldl auto status`. Owner only; persisted in the bot DB.
+// `alldl auto on/off` (this chat only), `alldl auto status`.
+// Owner only; persisted in the bot DB. No global/all-chats mode.
 async function handleAutoAlldlToggle(m, from, reply, parsed, prefix, altChatId) {
     const usage = `🛰️ *Auto Download*\n` +
         `${prefix}alldl auto on — this chat\n` +
         `${prefix}alldl auto off — this chat\n` +
-        `${prefix}alldl auto all on — all chats\n` +
-        `${prefix}alldl auto status`;
+        `${prefix}alldl auto status\n` +
+        `Per-chat only: activate it in each group/chat where you want it.`;
     if (parsed.action === 'usage') return await reply(usage);
     if (parsed.action === 'status') {
         const here = autoAlldl.isAutoAlldlEnabled(config, from, altChatId);
-        const global = String(config.AUTO_ALLDL_GLOBAL).toLowerCase() === 'true';
         return await reply(
-            `🛰️ *Auto Download:* ${here ? 'ON ✅' : 'OFF'} (this chat)\n` +
-            `🌐 *All chats:* ${global ? 'ON ✅' : 'OFF'}\n` +
+            `🛰️ *Auto Download:* ${here ? 'ON ✅' : 'OFF'} (this chat only)\n` +
             `Social links sent without a command ${here ? 'will download automatically.' : 'will not auto-download here.'}\n\n${usage}`
         );
     }
@@ -1408,10 +1406,9 @@ async function handleAutoAlldlToggle(m, from, reply, parsed, prefix, altChatId) 
         if (config[key] !== value) throw new Error('Could not save the auto-download setting, try again.');
     }
     await m.react('✅');
-    const where = parsed.scope === 'global' ? 'all chats' : 'this chat';
     return await reply(parsed.turnOn
-        ? `✅ *Auto Download ON* (${where}) — social links sent without a command will download automatically.`
-        : `✅ *Auto Download OFF* (${where}) — links will not auto-download${parsed.scope === 'chat' ? ' here' : ''}. Use alldl <link> manually.`);
+        ? `✅ *Auto Download ON* (this chat only) — social links sent here without a command will download automatically.`
+        : `✅ *Auto Download OFF* (this chat) — links will not auto-download here. Use alldl <link> manually.`);
 }
 
 cmd({
