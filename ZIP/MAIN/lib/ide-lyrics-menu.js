@@ -30,6 +30,30 @@ const PRESETS = [
   { orientation: "landscape", language: "js", style: "cinematic", label: "Landscape · JavaScript · Cinematic" },
   { orientation: "portrait", language: "python", style: "cinematic", label: "Portrait · Python · Cinematic" },
   { orientation: "landscape", language: "python", style: "cinematic", label: "Landscape · Python · Cinematic" },
+  // Non-IDE styles: language does not apply (kept "js" for the API
+  // payload), so labels stay short: orientation + style only.
+  { orientation: "portrait", language: "js", style: "karaoke", label: "Portrait · Karaoke" },
+  { orientation: "landscape", language: "js", style: "karaoke", label: "Landscape · Karaoke" },
+  { orientation: "portrait", language: "js", style: "vinyl", label: "Portrait · Vinyl" },
+  { orientation: "landscape", language: "js", style: "vinyl", label: "Landscape · Vinyl" },
+  { orientation: "portrait", language: "js", style: "imessage", label: "Portrait · iMessage" },
+  { orientation: "landscape", language: "js", style: "imessage", label: "Landscape · iMessage" },
+  { orientation: "portrait", language: "js", style: "whatsapp", label: "Portrait · WhatsApp" },
+  { orientation: "landscape", language: "js", style: "whatsapp", label: "Landscape · WhatsApp" },
+  { orientation: "portrait", language: "js", style: "terminal", label: "Portrait · Terminal" },
+  { orientation: "landscape", language: "js", style: "terminal", label: "Landscape · Terminal" },
+  { orientation: "portrait", language: "js", style: "neon", label: "Portrait · Neon" },
+  { orientation: "landscape", language: "js", style: "neon", label: "Landscape · Neon" },
+  { orientation: "portrait", language: "js", style: "album", label: "Portrait · Album" },
+  { orientation: "landscape", language: "js", style: "album", label: "Landscape · Album" },
+  { orientation: "portrait", language: "js", style: "typewriter", label: "Portrait · Typewriter" },
+  { orientation: "landscape", language: "js", style: "typewriter", label: "Landscape · Typewriter" },
+  { orientation: "portrait", language: "js", style: "retro", label: "Portrait · Retro" },
+  { orientation: "landscape", language: "js", style: "retro", label: "Landscape · Retro" },
+  { orientation: "portrait", language: "js", style: "wave", label: "Portrait · Wave" },
+  { orientation: "landscape", language: "js", style: "wave", label: "Landscape · Wave" },
+  { orientation: "portrait", language: "js", style: "minimal", label: "Portrait · Minimal" },
+  { orientation: "landscape", language: "js", style: "minimal", label: "Landscape · Minimal" },
 ];
 
 const LANGUAGE_TOKENS = {
@@ -47,6 +71,17 @@ const STYLE_TOKENS = {
   black: "python",
   pro: "pro",
   cinematic: "cinematic", cine: "cinematic",
+  karaoke: "karaoke", "sing-along": "karaoke", singalong: "karaoke",
+  vinyl: "vinyl", record: "vinyl", lp: "vinyl",
+  imessage: "imessage", "i-message": "imessage", imsg: "imessage", iphone: "imessage",
+  whatsapp: "whatsapp", "whats-app": "whatsapp", chat: "whatsapp",
+  terminal: "terminal", hacker: "terminal", hack: "terminal", shell: "terminal", console: "terminal",
+  neon: "neon", glow: "neon",
+  album: "album", "album-art": "album", albumart: "album", cover: "album",
+  typewriter: "typewriter",
+  retro: "retro", vhs: "retro", vintage: "retro", "old-school": "retro", oldschool: "retro",
+  wave: "wave", waves: "wave", waveform: "wave",
+  minimal: "minimal", clean: "minimal", simple: "minimal",
 };
 const ORIENTATION_TOKENS = {
   portrait: "portrait", vertical: "portrait",
@@ -65,8 +100,10 @@ function parseIdeLyricsArgs(q) {
   let style = "typing";
   let direct = false;
   let query = String(q || "").trim();
-  for (let n = 0; n < 5; n++) {
-    const m = query.match(/^([A-Za-z+]+|\d{1,3}s?)\s+(.+)$/is);
+  // Up to 6 leading tokens: duration + orientation + language + style,
+  // with headroom for an alias/repeat (e.g. "chat whatsapp <song>").
+  for (let n = 0; n < 6; n++) {
+    const m = query.match(/^([A-Za-z][A-Za-z+-]*|\d{1,3}s?)\s+(.+)$/is);
     if (!m) break;
     const token = m[1].toLowerCase();
     if (ORIENTATION_TOKENS[token]) { orientation = ORIENTATION_TOKENS[token]; direct = true; }

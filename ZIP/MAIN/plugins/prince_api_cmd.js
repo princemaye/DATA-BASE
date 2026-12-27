@@ -433,7 +433,7 @@ cmd({
     filename: __filename
 }, async (conn, mek, m, { from, q, reply, prefix }) => {
     try {
-        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nA menu will show: reply with a number to choose portrait/landscape, programming language and style.\n\nDirect (no menu):\nidelyrics landscape python typing Shape of You | Ed Sheeran\nidelyrics 30 portrait js Shape of You | Ed Sheeran\nLanguages: js, ts, python, rust, java, cpp\nStyles: typing (first design), autocomplete, error, black, pro, cinematic");
+        if (!q) return reply("💻 *IDE Lyrics*\nSong lyrics typed as code in a dark IDE video, synced to the music.\n\nHow to use:\nidelyrics <song> | <artist>\nExample:\nidelyrics Shape of You | Ed Sheeran\n\nA menu will show: reply with a number to choose portrait/landscape, programming language and style.\n\nDirect (no menu):\nidelyrics landscape python typing Shape of You | Ed Sheeran\nidelyrics 30 portrait js Shape of You | Ed Sheeran\nidelyrics portrait karaoke Shape of You | Ed Sheeran\nLanguages: js, ts, python, rust, java, cpp\nStyles: typing (first design), autocomplete, error, black, pro, cinematic\nMore styles: karaoke, vinyl, imessage, whatsapp (chat), terminal (hacker), neon, album, typewriter, retro (vhs), wave, minimal");
         const parsed = parseIdeLyricsArgs(q);
         const [titlePart, artistPart] = parsed.query.split("|").map((part) => part.trim());
         if (!titlePart) return reply("💻 Give me a song name.\nExample: idelyrics Shape of You | Ed Sheeran");
