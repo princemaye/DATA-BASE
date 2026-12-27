@@ -3472,7 +3472,7 @@ cmd(
                     `📞 *Anti-Call:* ${anticall.isOn(config, "ANTI_CALL") ? "ON" : "OFF"}\n` +
                     `🎬 *Video clip mode:* ${anticall.isOn(config, "ANTI_CALL_VIDEO") ? "ON" : "OFF"}\n` +
                     `💾 *Saved clip:* ${clip ? `yes${anticall.clipSummary(clip)}` : "none — reply a video with " + p + "anticall video"}\n` +
-                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? "ready" : "not loaded (reject + send clip fallback)"}`,
+                    `📡 *In-call playback:* ${anticall.voipActive(conn) ? "ready" : `not loaded — ${anticall.voipState(conn).reason || "reject + send clip fallback"}`}`,
                 );
             }
 
@@ -3506,23 +3506,12 @@ cmd(
             await saveSetting("ANTI_CALL", "true");
             await saveSetting("ANTI_CALL_VIDEO", "true");
 
-            // Try to load the VoIP stack; install it on demand once.
-            let voip = anticall.ensureVoip(conn, config);
-            if (!voip.active && /not installed/.test(voip.reason || "")) {
-                await reply("⏳ Installing call playback support (one time)…");
-                try {
-                    if (anticall.installVoipDeps()) {
-                        // Fresh require after install: clear the failed state
-                        // by using a new socket-keyed attempt via a shim conn.
-                        voip = anticall.ensureVoip(conn, config, {
-                            loadVoip: () => require("baileys-voip"),
-                        });
-                    }
-                } catch (e) {
-                    console.log("[anticall] voip install failed:", e.message);
-                }
-            }
-            return reply(anticall.formatVideoOn(clip, voip.active));
+            // Load the VoIP stack (ESM import); install it on demand
+            // once if needed, then retry the load either way.
+            const voip = await anticall.ensureVoipWithInstall(conn, config, {
+                onInstall: () => reply("⏳ Installing call playback support (one time)…"),
+            });
+            return reply(anticall.formatVideoOn(clip, voip.active, voip.reason));
         } catch (e) {
             console.log("Anticall error:", e.message || e);
             try { await m.react("❌"); } catch (_) {}

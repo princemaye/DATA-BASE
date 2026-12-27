@@ -23,7 +23,7 @@ const { spawn, spawnSync } = require('child_process');
 const CLIP_DIR_NAME = '.prince-anticall';
 const MAX_CLIP_BYTES = 64 * 1024 * 1024;
 const MAX_CLIP_SECONDS = 300;
-const VOIP_PACKAGES = ['baileys@^7.3.0', 'baileys-voip@0.1.3', 'node-datachannel'];
+const VOIP_PACKAGES = ['baileys@^7.3.0', 'baileys-voip@0.1.3', 'node-datachannel@^0.33.6'];
 
 function clipPaths(rootDir) {
     const dir = path.join(rootDir || path.join(__dirname, '..'), CLIP_DIR_NAME);
@@ -132,11 +132,13 @@ function clipSummary(input) {
 
 // The exact confirmation style the owner asked for. The second sentence
 // only promises in-call playback when the VoIP stack really loaded.
-function formatVideoOn(meta, voipAvailable) {
+function formatVideoOn(meta, voipAvailable, reason) {
     const head = `✅ Anti-Call *video ON* — auto-detected video, clip saved${clipSummary(meta)}. `;
-    return head + (voipAvailable
-        ? 'Incoming video calls will be answered and play it inside the call.'
-        : 'Incoming video calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys, so the clip is delivered as a video message.');
+    if (voipAvailable) {
+        return head + 'Incoming video calls will be answered and play it inside the call.';
+    }
+    const why = reason ? ` Reason: ${String(reason).replace(/\s+/g, ' ').slice(0, 220)}` : '';
+    return head + 'Incoming video calls will be rejected and this clip sent instead — in-call playback could not load on this host/Baileys, so the clip is delivered as a video message.' + why;
 }
 
 function parseAnticallArgs(q) {
@@ -169,60 +171,152 @@ function callVideoSize(meta, cap = 640) {
 // ── VoIP (optional, lazy) ────────────────────────────────────────────
 const voipStateByConn = new WeakMap();
 
-function defaultLoadVoip() {
-    return require('baileys-voip');
+// baileys-voip (and its baileys peer) are ESM-only ("type": "module").
+// require() of them only works on Node >= 22.12; on older hosts it throws
+// ERR_REQUIRE_ESM, which the old loader misreported as "not installed".
+// Dynamic import() is the correct loader on every supported Node.
+async function defaultLoadVoip() {
+    return import('baileys-voip');
 }
 
-function installVoipDeps(rootDir, spawnImpl = spawnSync) {
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const res = spawnImpl(npm, ['install', '--no-audit', '--no-fund', ...VOIP_PACKAGES], {
-        cwd: rootDir || path.join(__dirname, '..'),
-        stdio: 'inherit',
-        timeout: 10 * 60 * 1000,
+function shortError(e) {
+    const msg = String(e?.message || e || 'unknown error').replace(/\s+/g, ' ').trim();
+    return e?.code ? `${e.code}: ${msg}` : msg;
+}
+
+// Install the optional VoIP stack. Async (never blocks the bot's event
+// loop), output captured for the log/reason instead of inherited, and
+// --ignore-scripts so the bot's own root postinstall (or puppeteer's)
+// failing cannot fail this install; node-datachannel ships platform
+// prebuilds as optional deps and needs no install script.
+// --legacy-peer-deps avoids ERESOLVE against the existing deployer tree.
+function installVoipDeps(rootDir, spawnImpl = spawn) {
+    return new Promise((resolve) => {
+        const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        let out = '';
+        let child;
+        try {
+            child = spawnImpl(npm, [
+                'install', '--no-audit', '--no-fund', '--ignore-scripts',
+                '--legacy-peer-deps', ...VOIP_PACKAGES,
+            ], { cwd: rootDir || path.join(__dirname, '..') });
+        } catch (e) {
+            return resolve({ ok: false, code: null, tail: shortError(e) });
+        }
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, 10 * 60 * 1000);
+        if (timer.unref) timer.unref();
+        const collect = (d) => { out = (out + d).slice(-4000); };
+        child.stdout?.on('data', collect);
+        child.stderr?.on('data', collect);
+        child.on('error', (e) => {
+            clearTimeout(timer);
+            resolve({ ok: false, code: null, tail: shortError(e) });
+        });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ ok: code === 0, code, tail: out.trim().split('\n').slice(-6).join(' ') });
+        });
     });
-    return !res.error && res.status === 0;
 }
 
 // Create the call manager for this socket if baileys-voip can load.
-// Returns { active, reason }. Safe to call repeatedly.
-function ensureVoip(conn, config, options = {}) {
+// Async: ESM import + the WASM engine's own ready promise are awaited,
+// so "active" is only claimed when the engine really started.
+// Returns { active, reason }. Safe to call repeatedly; concurrent
+// calls share one attempt, a later call retries after a failure.
+async function ensureVoip(conn, config, options = {}) {
     const existing = voipStateByConn.get(conn);
     if (existing?.active) return existing;
-    if (existing && !options.loadVoip) return existing;
-    // Inactive cached state + explicit loader = retry (e.g. just installed).
+    if (existing?.pending) return existing.pending;
     const log = options.log || console.log;
-    let voip;
-    try {
-        voip = (options.loadVoip || defaultLoadVoip)();
-    } catch (e) {
-        const state = { active: false, reason: `baileys-voip not installed (${e.code || e.message})` };
-        voipStateByConn.set(conn, state);
-        return state;
-    }
-    try {
-        if (!process.env.FFMPEG_PATH) {
-            const ff = findFfmpeg();
-            if (ff !== 'ffmpeg') process.env.FFMPEG_PATH = ff;
+    const attempt = (async () => {
+        let voip;
+        try {
+            voip = await (options.loadVoip || defaultLoadVoip)();
+        } catch (e) {
+            const state = { active: false, reason: `baileys-voip load failed (${shortError(e)})` };
+            voipStateByConn.set(conn, state);
+            log('[anticall] voip load failed:', state.reason);
+            return state;
         }
-        const manager = voip.createCallManager(conn);
-        const state = { active: true, manager, voip };
+        try {
+            if (!process.env.FFMPEG_PATH) {
+                const ff = findFfmpeg();
+                if (ff !== 'ffmpeg') process.env.FFMPEG_PATH = ff;
+            }
+            // Native relay dialer if it loads; otherwise the pure-UDP
+            // dialer (also what Android-identity sessions need, since
+            // their relays carry no auth_token for the data channel).
+            let managerOptions;
+            let dialer = 'node-datachannel';
+            try {
+                await (options.loadDatachannel || (() => import('node-datachannel')))();
+            } catch (e) {
+                if (typeof voip.createUdpDialer !== 'function') throw e;
+                managerOptions = { dialRelay: voip.createUdpDialer() };
+                dialer = 'udp (node-datachannel unavailable)';
+                log(`[anticall] node-datachannel unavailable (${shortError(e)}), using UDP relay dialer`);
+            }
+            if (String(process.env.ANTICALL_DIALER || '').toLowerCase() === 'udp'
+                && typeof voip.createUdpDialer === 'function') {
+                managerOptions = { dialRelay: voip.createUdpDialer() };
+                dialer = 'udp (ANTICALL_DIALER=udp)';
+            }
+            const manager = voip.createCallManager(conn, managerOptions);
+            manager.on('error', (e) => log('[anticall] voip error:', e?.message || e));
+            manager.on('incoming', (offer) => {
+                handleVoipIncoming(offer, config, { ...options, voip }).catch((e) =>
+                    log('[anticall] voip incoming failed:', e?.message || e));
+            });
+            if (manager.ready && typeof manager.ready.then === 'function') {
+                await Promise.race([
+                    manager.ready,
+                    new Promise((_, reject) => {
+                        const t = setTimeout(() => reject(new Error('voip engine start timed out (15s)')), 15000);
+                        if (t.unref) t.unref();
+                    }),
+                ]);
+            }
+            const state = { active: true, manager, voip, dialer };
+            voipStateByConn.set(conn, state);
+            log(`[anticall] baileys-voip call manager active (dialer: ${dialer})`);
+            return state;
+        } catch (e) {
+            const state = { active: false, reason: `baileys-voip failed to start: ${shortError(e)}` };
+            voipStateByConn.set(conn, state);
+            log('[anticall] voip start failed:', state.reason);
+            return state;
+        }
+    })();
+    voipStateByConn.set(conn, { active: false, pending: attempt, reason: 'loading' });
+    return attempt;
+}
+
+// Load, and if that fails install the optional stack once and retry —
+// retrying even when npm exits non-zero, because the packages often
+// land despite a postinstall/peer complaint elsewhere in the tree.
+async function ensureVoipWithInstall(conn, config, options = {}) {
+    const log = options.log || console.log;
+    let state = await ensureVoip(conn, config, options);
+    if (state.active || options.install === false) return state;
+    if (options.onInstall) { try { await options.onInstall(); } catch (_) {} }
+    log('[anticall] installing call playback support (one time):', VOIP_PACKAGES.join(' '));
+    const install = await (options.installVoipDeps || installVoipDeps)(options.rootDir);
+    log(`[anticall] voip install ${install.ok ? 'ok' : `failed (exit ${install.code})`}${install.tail ? `: ${install.tail}` : ''}`);
+    state = await ensureVoip(conn, config, options);
+    if (!state.active && !install.ok) {
+        state = { ...state, reason: `${state.reason}; npm install exit ${install.code}${install.tail ? ` — ${install.tail}` : ''}` };
         voipStateByConn.set(conn, state);
-        manager.on('error', (e) => log('[anticall] voip error:', e?.message || e));
-        manager.on('incoming', (offer) => {
-            handleVoipIncoming(offer, config, { ...options, voip }).catch((e) =>
-                log('[anticall] voip incoming failed:', e?.message || e));
-        });
-        log('[anticall] baileys-voip call manager active');
-        return state;
-    } catch (e) {
-        const state = { active: false, reason: `baileys-voip failed to start: ${e.message}` };
-        voipStateByConn.set(conn, state);
-        return state;
     }
+    return state;
 }
 
 function voipActive(conn) {
     return !!voipStateByConn.get(conn)?.active;
+}
+
+function voipState(conn) {
+    return voipStateByConn.get(conn) || { active: false, reason: 'not loaded yet' };
 }
 
 async function handleVoipIncoming(offer, config, options = {}) {
@@ -287,6 +381,6 @@ module.exports = {
     CLIP_DIR_NAME, MAX_CLIP_BYTES, MAX_CLIP_SECONDS, VOIP_PACKAGES,
     clipPaths, orientationOf, normalizeMeta, parseFfmpegProbe, probeClipFile,
     saveClip, loadClip, clipSummary, formatVideoOn, parseAnticallArgs,
-    isOn, callVideoSize, ensureVoip, voipActive, installVoipDeps,
+    isOn, callVideoSize, ensureVoip, ensureVoipWithInstall, voipActive, voipState, installVoipDeps,
     handleVoipIncoming, handleCallEvent,
 };

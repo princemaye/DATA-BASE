@@ -3574,8 +3574,11 @@ if (typeof body === 'string' && body.startsWith("fch")) {
 // Otherwise: reject + send the saved clip (video mode) or a notice.
 const anticall = require('./lib/anticall');
 if (String(config.ANTI_CALL_VIDEO).toLowerCase() === 'true') {
-    const voip = anticall.ensureVoip(conn, config);
-    console.log(`[anticall] video mode on, in-call playback ${voip.active ? 'ready' : 'unavailable: ' + voip.reason}`);
+    // Background: installs the optional VoIP stack if a redeploy wiped
+    // node_modules; calls fall back to reject+clip until it is ready.
+    anticall.ensureVoipWithInstall(conn, config)
+        .then((voip) => console.log(`[anticall] video mode on, in-call playback ${voip.active ? 'ready' : 'unavailable: ' + voip.reason}`))
+        .catch((e) => console.log('[anticall] voip setup failed:', e.message || e));
 }
 conn.ev.on('call', async (calls) => {
     try {
