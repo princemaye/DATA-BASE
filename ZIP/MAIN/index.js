@@ -3628,9 +3628,12 @@ startAnticallVoip();
 // until the owner re-runs the anticall video command.
 conn.ev.on('connection.update', ({ connection }) => {
     if (connection !== 'open') return;
-    // Rechecks cover slow DB config loads: if none of these ran
+    // Start immediately (config may already be loaded on reconnect),
+    // then rechecks cover slow DB config loads: if none of these ran
     // after ANTI_CALL_VIDEO became true, the first call would hit
-    // a bot with no VoIP manager and fail cold.
+    // a bot with no VoIP manager and sit on "connecting" cold.
+    startAnticallVoip();
+    setTimeout(startAnticallVoip, 2000);
     setTimeout(startAnticallVoip, 5000);
     setTimeout(startAnticallVoip, 20000);
     setTimeout(startAnticallVoip, 60000);
