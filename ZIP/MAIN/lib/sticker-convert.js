@@ -133,14 +133,14 @@ function repackStickerExif(buffer, packName, authorName, extra = {}) {
     return Buffer.concat([riffHeader, body]);
 }
 
-const STICKER_MAX_BYTES = 1024 * 1024; // WhatsApp animated sticker ceiling
-const STICKER_RETRY_BYTES = 950 * 1024;
-// In-chat cap: WhatsApp's sticker-PACK rules say 10s/500KB, but
-// stickers relayed in chat are not pack-validated — the working
-// reference bot (Kerm) ships 20s. We go to 30s, scaling fps/quality
-// down as duration grows so the WebP stays under the ~1MB ceiling
-// clients accept; longer videos auto-trim to the first 30s.
-const STICKER_MAX_SECONDS = 30;
+const STICKER_MAX_BYTES = 1024 * 1024; // fallback ceiling only (reference)
+const STICKER_RETRY_BYTES = 500 * 1024; // reference target: animated sticker <500KB
+// In-chat cap 40s (user: reference bot's max is 40s), auto-trim
+// longer videos to the first 40s. The reference ladder targets
+// <500KB and only accepts up to <1MB as a last fallback; our old
+// ~950KB target shipped 17s stickers at ~895KB and clients showed
+// them silent, so the 500KB target is part of the sound fix.
+const STICKER_MAX_SECONDS = 40;
 
 // Probe real duration via ffmpeg stderr (msg.seconds can be missing).
 function probeSeconds(ffmpegBin, inputPath) {
@@ -163,23 +163,24 @@ function probeSeconds(ffmpegBin, inputPath) {
 // 30s sticker fits the size ceiling instead of failing. Last rungs
 // shorten only as a size rescue for very busy video.
 function stickerAttempts(secs) {
-    const ladder = secs > 20
-        ? [[6, 35], [5, 28], [4, 22], [3, 18], [2, 15]]
-        : secs > 10
-            ? [[8, 40], [6, 32], [5, 25], [4, 20], [3, 16]]
-            : secs > 5
-                ? [[12, 55], [8, 35], [5, 25], [4, 20]]
-                : [[15, 70], [12, 55], [10, 45], [8, 35], [6, 30]];
-    const attempts = ladder.map(([fps, quality]) => ({ fps, quality, seconds: secs }));
-    if (secs > 15) attempts.push({ fps: 3, quality: 15, seconds: 15 });
-    return attempts;
+    // Reference ladder (Kerm), extended past its 20s for our 40s cap.
+    const ladder = secs > 30
+        ? [[5, 30], [4, 25], [3, 20], [2, 18], [2, 15]]
+        : secs > 15
+            ? [[6, 35], [5, 30], [4, 25], [3, 20], [2, 18]]
+            : secs > 10
+                ? [[8, 40], [6, 35], [5, 30], [4, 25], [3, 20]]
+                : secs > 5
+                    ? [[10, 50], [8, 40], [6, 35], [5, 30], [4, 25], [3, 20]]
+                    : [[15, 70], [12, 60], [10, 50], [8, 45], [6, 40], [6, 30]];
+    return ladder.map(([fps, quality]) => ({ fps, quality, seconds: secs }));
 }
 
 // Replied video/GIF -> animated sticker. Auto-trims to the first
-// 30s (never rejects for length), 512x512, center-crop fills the
+// 40s (never rejects for length), 512x512, center-crop fills the
 // square by default (crop:false pads the whole frame), retries at
-// lower fps/quality while too large; only as a last size rescue
-// does it shorten rather than fail. The returned Buffer carries
+// lower fps/quality until <500KB (reference target), accepting
+// <1MB only as the reference's last fallback. The returned Buffer carries
 // .durationSeconds (actual sticker length) so sound extraction
 // can match it.
 // Note: the WebP itself carries no audio; WhatsApp sound stickers
@@ -201,23 +202,20 @@ async function videoToAnimatedSticker(buffer, { pack, author, crop = true, ffmpe
                 ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase,crop=512:512`
                 : `fps=${fps},scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
             try {
+                // Reference ffmpeg shape: -t before -i, -q:v,
+                // -lossless 0, no preset/compression_level extras.
                 await runFfmpeg(ffmpegBin, [
-                    '-y', '-i', tmpIn,
-                    '-t', String(seconds),
+                    '-y', '-v', 'error', '-t', String(seconds), '-i', tmpIn, '-an',
                     '-vf', filter,
-                    '-an',
-                    '-vcodec', 'libwebp_anim',
-                    '-loop', '0',
-                    '-compression_level', '6',
-                    '-quality', String(quality),
-                    '-preset', 'icon',
+                    '-c:v', 'libwebp_anim', '-lossless', '0', '-q:v', String(quality),
+                    '-loop', '0', '-f', 'webp',
                     tmpOut,
                 ]);
                 const webp = fs.readFileSync(tmpOut);
                 if (!isAnimatedWebp(webp)) throw new Error('Conversion produced no animated WebP');
-                best = repackStickerExif(webp, pack, author);
+                best = repackStickerExif(webp, pack, author, { emojis: ['🔊'] });
                 best.durationSeconds = Math.min(seconds, secs);
-                if (best.length <= STICKER_RETRY_BYTES) return best;
+                if (best.length > 100 && best.length < STICKER_RETRY_BYTES) return best;
             } finally {
                 try { fs.unlinkSync(tmpOut); } catch (_) {}
             }
@@ -284,6 +282,7 @@ module.exports = {
     videoToAnimatedSticker,
     stickerToVideoOrImage,
     STICKER_MAX_BYTES,
+    STICKER_RETRY_BYTES,
     STICKER_MAX_SECONDS,
     stickerAttempts,
     probeSeconds,

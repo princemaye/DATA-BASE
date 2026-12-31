@@ -30,6 +30,15 @@
 // sent the wrong stanza and clients showed it silent. No guessed
 // contextInfo marker/mediaDomainInfo fields are added on send;
 // the decode patch still reads them when other clients send them.
+// 2026-12-31 second pass, still silent live: every remaining
+// deviation from the reference was removed — no quoted
+// contextInfo, no messageContextInfo/messageSecret, no EXIF
+// sound-sha256, sticker uploaded first with { sticker } only,
+// audio second, waveform only on the final audioMessage (not in
+// prepare input), WebP targeted <500KB, proto encode probes what
+// the fork already encodes natively (reference) so fields are
+// never written twice, and premium/emojis/audio are appended
+// only when audioMessage is present, exactly like the reference.
 // The decode patch MUST be installed before the socket connects
 // (index.js / lib/msg.js call ensurePatched at load): patching
 // only on send meant incoming field 134 / StickerMessage field 26
@@ -50,7 +59,7 @@ const { findFfmpeg, readStickerExif, repackStickerExif } = require('./sticker-co
 
 const AUDIO_MAX_BYTES = 950 * 1024;
 const STICKER_MAX_BYTES = 950 * 1024;
-const DEFAULT_SECONDS = 30; // matches videoToAnimatedSticker auto-trim cap
+const DEFAULT_SECONDS = 40; // matches videoToAnimatedSticker auto-trim cap
 
 let baileysModule;
 try { baileysModule = require('prince-baileys'); } catch (_) { baileysModule = null; }
@@ -158,28 +167,47 @@ function patchProto(p) {
     if (!SM || !AM) return false;
 
     // StickerMessage: premium (24, varint), emojis (25, string),
-    // audioMessage (26, AudioMessage).
+    // audioMessage (26, AudioMessage). Probe what this fork
+    // already encodes natively (reference mechanism) so nothing
+    // is ever written twice.
     if (typeof SM.encode === 'function') {
         const prevEncode = SM.encode;
-        SM.encode = function (message, writer) {
-            const audio = message && message.audioMessage;
-            const emojis = message && message.emojis;
-            const premium = message && message.premium;
-            if (message) {
-                if (audio) delete message.audioMessage;
-                if (emojis != null) delete message.emojis;
-                if (premium != null) delete message.premium;
+        const hasTag = (bytes, tag) => {
+            for (let i = 0; i + tag.length <= bytes.length; i++) {
+                if (tag.every((b, j) => bytes[i + j] === b)) return true;
             }
-            const w = prevEncode.call(this, message, writer);
-            if (message) {
-                if (premium != null) { message.premium = premium; w.uint32(192).uint32(premium ? 1 : 0); }
-                if (emojis != null) {
-                    message.emojis = emojis;
-                    for (const emoji of [].concat(emojis)) w.uint32(202).string(String(emoji));
+            return false;
+        };
+        const probe = (encode, value) => {
+            try { return Buffer.from(encode(value).finish()); } catch (_) { return Buffer.alloc(0); }
+        };
+        const stickerProbe = probe(prevEncode, {
+            premium: 0,
+            emojis: ['🔊'],
+            audioMessage: { mimetype: 'audio/ogg; codecs=opus', seconds: 1, ptt: false },
+        });
+        const nativePremium = hasTag(stickerProbe, [0xc0, 0x01, 0x00]); // field 24 varint 0
+        let nativeEmojis = hasTag(stickerProbe, [0xca, 0x01]) ? 'array' : null; // field 25
+        if (!nativeEmojis && hasTag(probe(prevEncode, { emojis: '🔊' }), [0xca, 0x01])) {
+            nativeEmojis = 'string';
+        }
+        const nativeAudio = hasTag(stickerProbe, [0xd2, 0x01]); // field 26
+        SM.encode = function (message, writer) {
+            const msg = message || {};
+            const emojis = Array.isArray(msg.emojis) ? msg.emojis : (msg.emojis ? [msg.emojis] : []);
+            const copy = { ...msg };
+            if (!nativePremium) delete copy.premium;
+            if (!nativeEmojis) delete copy.emojis;
+            else if (nativeEmojis === 'string') copy.emojis = emojis[0];
+            if (!nativeAudio) delete copy.audioMessage;
+            const w = prevEncode.call(this, copy, writer);
+            if (msg.audioMessage) {
+                if (!nativePremium) w.uint32((24 << 3) | 0).uint32(msg.premium ? 1 : 0);
+                if (!nativeEmojis) {
+                    for (const emoji of emojis) w.uint32((25 << 3) | 2).string(String(emoji));
                 }
-                if (audio) {
-                    message.audioMessage = audio;
-                    AM.encode(audio, w.uint32(210).fork()).ldelim();
+                if (!nativeAudio) {
+                    AM.encode(msg.audioMessage, w.uint32((26 << 3) | 2).fork()).ldelim();
                 }
             }
             return w;
@@ -296,28 +324,50 @@ function patchProto(p) {
     }
 
     // Message: audioStickerMessage (134, FutureProofMessage{ message }).
+    // Reference mechanism: relayed shape stays
+    // { stickerMessage: { audioMessage } } (Baileys emits the
+    // sticker media stanza); encode rewrites it into the
+    // field-134 envelope on the wire, without mutating the input.
     if (typeof M.encode === 'function') {
         const prevEncode = M.encode;
-        M.encode = function (message, writer) {
-            const wrapper = message && message.audioStickerMessage;
-            // Relayed shape is { stickerMessage: { audioMessage } }
-            // (so Baileys emits the sticker media stanza); rewrite
-            // it into the native field-134 envelope here, on wire.
-            const sticker = !wrapper && message && message.stickerMessage;
-            const soundSticker = sticker && sticker.audioMessage ? sticker : null;
-            if (wrapper) delete message.audioStickerMessage;
-            if (soundSticker) delete message.stickerMessage;
-            const w = prevEncode.call(this, message, writer);
-            if (wrapper) message.audioStickerMessage = wrapper;
-            if (soundSticker) message.stickerMessage = soundSticker;
-            const inner = wrapper ? wrapper.message
-                : soundSticker ? { stickerMessage: soundSticker } : null;
-            if (inner) {
-                const sub = w.uint32(1074).fork(); // field 134, wire 2
-                prevEncode.call(M, inner, sub.uint32(10).fork()).ldelim(); // original encode: no re-wrap
-                sub.ldelim();
+        const hasTag = (bytes, tag) => {
+            for (let i = 0; i + tag.length <= bytes.length; i++) {
+                if (tag.every((b, j) => bytes[i + j] === b)) return true;
             }
-            return w;
+            return false;
+        };
+        let nativeWrapper = false;
+        try {
+            nativeWrapper = hasTag(
+                Buffer.from(prevEncode({ audioStickerMessage: { message: { conversation: 'kerm' } } }).finish()),
+                [0xb2, 0x08], // field 134, length-delimited
+            );
+        } catch (_) {}
+        const writeWrapper = (writer, innerMessage) => {
+            writer.uint32((134 << 3) | 2).fork();
+            writer.uint32((1 << 3) | 2).fork();
+            prevEncode.call(M, innerMessage, writer); // original encode: no re-wrap
+            writer.ldelim();
+            writer.ldelim();
+            return writer;
+        };
+        M.encode = function (message, writer) {
+            const msg = message || {};
+            const sticker = msg.stickerMessage;
+            if (sticker && sticker.audioMessage && !msg.audioStickerMessage) {
+                const rest = { ...msg };
+                delete rest.stickerMessage;
+                return writeWrapper(prevEncode.call(this, rest, writer), { stickerMessage: sticker });
+            }
+            if (msg.audioStickerMessage && !nativeWrapper) {
+                const rest = { ...msg };
+                delete rest.audioStickerMessage;
+                return writeWrapper(
+                    prevEncode.call(this, rest, writer),
+                    (msg.audioStickerMessage && msg.audioStickerMessage.message) || {},
+                );
+            }
+            return prevEncode.call(this, msg, writer);
         };
     }
     for (const fn of ['fromObject', 'create']) {
@@ -442,8 +492,8 @@ async function extractStickerAudio(buffer, { ffmpegBin = findFfmpeg(), seconds =
     const tmpIn = path.join(os.tmpdir(), `snd_in_${id}`);
     fs.writeFileSync(tmpIn, buffer);
     try {
-        // Longer sound, lower bitrate: 30s at 64k would exceed
-        // WhatsApp's 256KB sound guideline; 40k keeps it ~150KB.
+        // Reference uses 64k; longer sound drops bitrate so 40s
+        // stays ~200KB instead of ~320KB at 64k.
         for (const bitrate of (cap > 20 ? ['40k', '32k'] : ['64k', '32k'])) {
             const tmpOut = path.join(os.tmpdir(), `snd_out_${id}_${bitrate}.ogg`);
             try {
@@ -495,20 +545,28 @@ function encodeVarint(n) {
     return Buffer.from(bytes);
 }
 
-// Stamp the WebP EXIF with the sound hash clients check before
-// showing the speaker. Preserves existing pack/author.
-function addSoundStickerExif(sticker, audio) {
+// Reference EXIF: plain pack/author + categories ["🔊"] via
+// wa-sticker-formatter's Exif, accepted only under 950KB. No
+// sound-sha256 (our earlier guess; the reference sends none and
+// its stickers have sound). Falls back to our repack with the
+// same fields, preserving pack name/author/id.
+async function addSoundStickerExif(sticker) {
     const existing = readStickerExif(sticker) || {};
-    return repackStickerExif(
-        sticker,
-        existing['sticker-pack-name'] || 'Sticker',
-        existing['sticker-pack-publisher'] || 'Bot',
-        {
-            ...(existing['sticker-pack-id'] ? { 'sticker-pack-id': existing['sticker-pack-id'] } : {}),
-            emojis: ['🔊'],
-            'sound-sha256': crypto.createHash('sha256').update(audio).digest('base64'),
-        },
-    );
+    const pack = existing['sticker-pack-name'] || 'Sticker';
+    const author = existing['sticker-pack-publisher'] || 'Bot';
+    try {
+        const { Exif } = require('wa-sticker-formatter');
+        if (Exif) {
+            const tagged = Buffer.from(await new Exif({
+                pack, author, categories: ['🔊'],
+            }).add(sticker));
+            if (tagged.length > 100 && tagged.length < 950 * 1024) return tagged;
+        }
+    } catch (_) {}
+    return repackStickerExif(sticker, pack, author, {
+        ...(existing['sticker-pack-id'] ? { 'sticker-pack-id': existing['sticker-pack-id'] } : {}),
+        emojis: ['🔊'],
+    });
 }
 
 // Pull { stickerMessage, audioMessage } out of any shape a sound
@@ -535,14 +593,20 @@ function extractSoundSticker(input) {
 function buildSoundStickerContent(stickerMessage, audioMessage) {
     // Relay as stickerMessage (Baileys media stanza); encode
     // rewrites to audioStickerMessage field 134 on the wire.
+    // Reference sends ONLY { stickerMessage } — no
+    // messageContextInfo/messageSecret, no contextInfo.
     return {
         stickerMessage: {
             ...stickerMessage,
+            mimetype: 'image/webp',
+            isAnimated: true,
+            width: 512,
+            height: 512,
+            stickerSentTs: stickerMessage.stickerSentTs || Date.now(),
             premium: 0,
             emojis: ['🔊'],
             audioMessage,
         },
-        messageContextInfo: { messageSecret: crypto.randomBytes(32) },
     };
 }
 
@@ -585,48 +649,47 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
         throw new Error('waUploadToServer/relayMessage unavailable on this connection');
     }
     ensurePatched(b);
-    // EXIF sound-sha256 must match the exact audio bytes uploaded.
-    try { sticker = addSoundStickerExif(sticker, audio); } catch (_) {}
+    try { sticker = await addSoundStickerExif(sticker); } catch (_) {}
     if (sticker.length > STICKER_MAX_BYTES) throw new Error('sticker too large for sound sticker');
 
     const me = userJid || conn.user?.id;
-    const { audioMessage } = await b.prepareWAMessageMedia(
-        {
-            audio,
+    // Reference order and prepare inputs, exactly: sticker first
+    // with { sticker } only, then audio. Waveform goes only on
+    // the final audioMessage, never in the prepare input. No
+    // quoted contextInfo, no messageContextInfo.
+    const stickerMedia = await b.prepareWAMessageMedia(
+        { sticker },
+        { upload: conn.waUploadToServer },
+    );
+    const audioSeconds = Math.max(1, Math.round(Number(seconds) || DEFAULT_SECONDS));
+    const audioMedia = await b.prepareWAMessageMedia(
+        // ptt must stay false: plain audio attachment, not a voice note.
+        { audio, mimetype: 'audio/ogg; codecs=opus', ptt: false, seconds: audioSeconds },
+        { upload: conn.waUploadToServer },
+    );
+    const stickerMessage = {
+        ...(stickerMedia.stickerMessage || {}),
+        mimetype: 'image/webp',
+        isAnimated: true,
+        width: 512,
+        height: 512,
+        stickerSentTs: Date.now(),
+        premium: 0,
+        emojis: ['🔊'],
+        audioMessage: {
+            ...(audioMedia.audioMessage || {}),
             mimetype: 'audio/ogg; codecs=opus',
+            seconds: audioSeconds,
             ptt: false,
-            seconds: Math.max(1, Math.ceil(Number(seconds) || DEFAULT_SECONDS)),
             ...(waveform ? { waveform } : {}),
         },
-        { upload: conn.waUploadToServer },
-    );
-    // Plain audio/ogg renders silently; the codec parameter is required.
-    audioMessage.mimetype = 'audio/ogg; codecs=opus';
-    audioMessage.ptt = false;
-    if (waveform && !audioMessage.waveform) audioMessage.waveform = waveform;
-
-    const { stickerMessage } = await b.prepareWAMessageMedia(
-        { sticker, isAnimated: true, width: 512, height: 512, mimetype: 'image/webp' },
-        { upload: conn.waUploadToServer },
-    );
-    stickerMessage.isAnimated = true;
-    stickerMessage.width = 512;
-    stickerMessage.height = 512;
-    stickerMessage.mimetype = 'image/webp';
-    if (!stickerMessage.stickerSentTs) stickerMessage.stickerSentTs = Date.now();
-    const contextInfo = quotedContextInfo(quoted, me);
-    if (contextInfo) {
-        stickerMessage.contextInfo = {
-            ...(stickerMessage.contextInfo || {}),
-            ...contextInfo,
-        };
-    }
-
-    const content = buildSoundStickerContent(stickerMessage, audioMessage);
+    };
     const messageId = typeof b.generateMessageIDV2 === 'function'
         ? b.generateMessageIDV2(me)
         : crypto.randomBytes(16).toString('hex').toUpperCase();
-    await conn.relayMessage(jid, content, { messageId });
+    await conn.relayMessage(jid, { stickerMessage }, { messageId });
+    console.log('[STICKER] sent with sound wrapper=134 webp=' + sticker.length +
+        'B audio=' + audio.length + 'B seconds=' + audioSeconds + ' chat=' + jid);
     return 'relay';
 }
 
