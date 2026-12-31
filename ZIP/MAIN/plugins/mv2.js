@@ -242,10 +242,10 @@ cmd({ pattern: "movie", alias: ["mv", "tv", "silentmovie"], react: "🎬", desc:
             const provider = CINVERSE_API_KEY ? "cinverse" : "pakidev";
             const result = provider === "cinverse"
                 ? await cinverseGet("/search", { q })
-                : await pakidevGet("/moviebox/suggest", { action: "suggest", q });
+                : await pakidevGet("/moviebox/search", { action: "search", q });
             const items = provider === "cinverse"
                 ? (result?.items || [])
-                : (result?.hot || []).flatMap((group) => group.items || []);
+                : (result?.results || []).slice(0, 20);
             if (!items.length) return reply(`*No results found for "${q}". ❌*`);
             let movieList = "";
             const numrep = [];
@@ -310,7 +310,7 @@ cmd({ pattern: "movie_go", react: "🎬", dontAddCommandList: true, filename: __
             ]);
             const detail = isCInverse ? detailEnvelope?.subject : detailEnvelope;
             const coverMedia = coverBuf ? { image: coverBuf } : { image: { url: config.LOGO } };
-            const seasons = isCInverse ? (detailEnvelope?.resource?.seasons || []) : (seasonsData?.seasons || detail?.seasons || []);
+            const seasons = isCInverse ? (detailEnvelope?.seasons || detailEnvelope?.subject?.seasons || detailEnvelope?.resource?.seasons || []) : (seasonsData?.seasons || detail?.seasons || []);
             const info = `╭──────────────────╮\n│ ${isTV ? "📺 Series" : "🎬 Movie"}\n╰──────────────────╯\n\n  ▫ 🎞️ Title    : *${detail?.title || title}*\n  ▫ 📅 Released : ${(detail?.releaseDate || releaseDate).slice(0, 10)}\n  ▫ 🎀 Genre    : ${detail?.genre || genre}\n  ▫ ⭐ Rating   : ${detail?.imdbRatingValue ?? detail?.rating ?? rating}\n` + (isTV ? `  ▫ 📺 Seasons  : ${seasons.length || "N/A"}\n` : "") + (detail?.description ? `\n📝 _${detail.description.slice(0, 200)}${detail.description.length > 200 ? "..." : ""}_\n` : "");
             if (isTV) {
                 if (!seasons.length) return conn.sendMessage(from, { ...coverMedia, caption: `${info}\n❌ *No season data found.*\n\n${config.FOOTER}` }, { quoted: mek });
@@ -318,7 +318,7 @@ cmd({ pattern: "movie_go", react: "🎬", dontAddCommandList: true, filename: __
                 const numrep = [];
                 for (const season of seasons.sort((a, b) => (a.season ?? a.se ?? 0) - (b.season ?? b.se ?? 0))) {
                     const seasonNum = season.season ?? season.se ?? 0;
-                    const count = season.episode_count || season.maxEp || season.episode_numbers?.length || 0;
+                    const count = season.episode_count || season.episodeCount || season.maxEp || season.episode_numbers?.length || 0;
                     seasonList += `*${formatNumber(numrep.length + 1)} ||* 📁 Season ${seasonNum}  •  ${count || "?"} episode${count === 1 ? "" : "s"}\n`;
                     numrep.push(`${prefix}mv_season ${[id, detail?.title || title, cover, seasonNum, provider].join("🎈")}`);
                 }
@@ -363,7 +363,7 @@ cmd({ pattern: "mv_season", react: "📺", dontAddCommandList: true, filename: _
             let episodes;
             if (provider === "cinverse") {
                 const detail = await cinverseGet(`/detail/${encodeURIComponent(id)}`);
-                const seasonInfo = (detail?.resource?.seasons || []).find(item => Number(item.se ?? item.season) === season);
+                const seasonInfo = (detail?.seasons || detail?.subject?.seasons || detail?.resource?.seasons || []).find(item => Number(item.se ?? item.season) === season);
                 const allEpNums = String(seasonInfo?.allEp || "").match(/\d+/g) || [];
                 const episodeCount = Math.min(500, Number(seasonInfo?.maxEp) || Number(allEpNums[allEpNums.length - 1]) || 0);
                 episodes = Array.from({ length: episodeCount }, (_, index) => ({ episode: index + 1, title: `Episode ${index + 1}` }));

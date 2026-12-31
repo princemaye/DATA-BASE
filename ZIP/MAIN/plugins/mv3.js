@@ -122,6 +122,50 @@ async function pakidevGet(path, params = {}) {
     }
 }
 
+// Pakidev stream currently returns only a notice clip (no streams) for
+// every title, so fall back to CInverse sources/download for the same
+// MovieBox subjectId when Pakidev has no usable options.
+const CINVERSE_API = process.env.CINVERSE_API_BASE || "https://stream.cinverse.com.ng/api/v1";
+const CINVERSE_API_KEY = "cv-prince";
+async function cinverseGet(path, params = {}) {
+    let lastError;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+            const res = await axios.get(`${CINVERSE_API}${path}`, {
+                params,
+                headers: { "X-Api-Key": CINVERSE_API_KEY },
+                timeout: 90000,
+            });
+            if (!res.data?.success) throw new Error(res.data?.message || res.data?.error || "CInverse API request failed");
+            return res.data.data;
+        } catch (error) {
+            lastError = error;
+            const status = error.response?.status;
+            const transient = !status || [502, 503, 504, 429].includes(status)
+                || error.code === "ECONNABORTED" || error.code === "ETIMEDOUT";
+            if (!transient || attempt === 3) throw error;
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    }
+    throw lastError;
+}
+
+function cinverseDownloadUrl(id, season, episode, quality) {
+    const resolution = parseInt(String(quality).replace(/\D/g, ""), 10);
+    if (!Number.isFinite(resolution) || resolution <= 0) throw new Error("Invalid resolution selected");
+    return `${CINVERSE_API}/download/${encodeURIComponent(id)}/${season}/${episode}?resolution=${resolution}`;
+}
+
+async function streamOptions(id, season, episode) {
+    try {
+        const data = await pakidevGet("/moviebox/stream", { action: "stream", id, season, episode });
+        const options = normalizeDownloadOptions(data);
+        if (options.length) return { options, provider: "pakidev" };
+    } catch (_) { /* fall through to CInverse */ }
+    const data = await cinverseGet(`/sources/${encodeURIComponent(id)}/${season}/${episode}`);
+    return { options: normalizeDownloadOptions(data), provider: "cinverse" };
+}
+
 function formatNumber(n) { return String(n).padStart(2, "0"); }
 
 function formatDuration(seconds) {
@@ -176,7 +220,7 @@ async function freshMovieStreamUrl(id, season, episode, quality) {
     const options = normalizeDownloadOptions(data);
     const wanted = parseInt(String(quality).replace(/\D/g, ""), 10);
     const selected = options.find((item) => parseInt(item.resolution, 10) === wanted) || options[0];
-    if (!selected?.url) throw new Error("Pakidev returned no usable stream URL for this quality");
+    if (!selected?.url) return cinverseDownloadUrl(id, season, episode, quality);
     return selected.url;
 }
 
@@ -192,8 +236,8 @@ cmd({ pattern: "movie3", alias: ["mv3", "pakmovie"], react: "🎬", desc: "Searc
             if (block) return reply(block);
             if (!q) return reply(`*Please provide a movie or series name. ❓*\n\n💮 Example: ${prefix}movie3 Avengers`);
             const provider = "pakidev";
-            const result = await pakidevGet("/moviebox/suggest", { action: "suggest", q });
-            const items = (result?.hot || []).flatMap((group) => group.items || []);
+            const result = await pakidevGet("/moviebox/search", { action: "search", q });
+            const items = (result?.results || []).slice(0, 20);
             if (!items.length) return reply(`*No results found for "${q}". ❌*`);
             let movieList = "";
             const numrep = [];
@@ -266,8 +310,7 @@ cmd({ pattern: "movie3_go", react: "🎬", dontAddCommandList: true, filename: _
                 const msg = await conn.sendMessage(from, { ...coverMedia, caption: `${info}${seasonList}\n${config.FOOTER}` }, { quoted: mek });
                 return storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
             }
-            const streamData = await pakidevGet("/moviebox/stream", { action: "stream", id, season: 0, episode: 0 });
-            const qualities = normalizeDownloadOptions(streamData);
+            const { options: qualities, provider: streamProvider } = await streamOptions(id, 0, 0);
             if (!qualities.length) return conn.sendMessage(from, { ...coverMedia, caption: `${info}\n❌ *No download links found for this title.*\n_The API may not have a resource yet._\n\n${config.FOOTER}` }, { quoted: mek });
             let qualityList = "\n▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃\n📥 *Select Quality:*\n\n";
             const numrep = [];
@@ -275,7 +318,7 @@ cmd({ pattern: "movie3_go", react: "🎬", dontAddCommandList: true, filename: _
                 const quality = `${dl.resolution || "?"}p`;
                 const size = dl.sizeLabel || "N/A";
                 qualityList += `*${formatNumber(numrep.length + 1)} ||* 🎯 ${quality}  •  📦 ${size}  •  ⏱ ${formatDuration(dl.duration)}\n`;
-                numrep.push(`${prefix}movie3_dl ${[provider, id, detail?.title || title, quality, size, cover, "", 0, 0].join("🎈")}`);
+                numrep.push(`${prefix}movie3_dl ${[streamProvider, id, detail?.title || title, quality, size, cover, "", 0, 0].join("🎈")}`);
             }
             const msg = await conn.sendMessage(from, { ...coverMedia, caption: `${info}${qualityList}\n${config.FOOTER}` }, { quoted: mek });
             await storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
@@ -334,12 +377,12 @@ cmd({ pattern: "mv3_ep", react: "🎯", dontAddCommandList: true, filename: __fi
             const epTitle = parts[5] || `Episode ${episode}`;
             const provider = "pakidev";
             const epLabel = `S${season}E${String(episode).padStart(2, "0")} — ${epTitle}`;
-            const [coverBuf, streamData] = await Promise.all([
+            const [coverBuf, streamResult] = await Promise.all([
                 safeImageBuffer(cover),
-                pakidevGet("/moviebox/stream", { action: "stream", id, season, episode }),
+                streamOptions(id, season, episode),
             ]);
             const coverMedia = coverBuf ? { image: coverBuf } : { image: { url: config.LOGO } };
-            const qualities = normalizeDownloadOptions(streamData);
+            const qualities = streamResult.options;
             if (!qualities.length) return conn.sendMessage(from, { ...coverMedia, caption: `❌ *No download links found for ${epLabel}.*\n\n${config.FOOTER}` }, { quoted: mek });
             let qualityList = `╭──────────────────╮\n│ 📺 *${title}*\n│ 🎬 ${epLabel}\n╰──────────────────╯\n\n📥 *Select Quality:*\n\n`;
             const numrep = [];
@@ -347,7 +390,7 @@ cmd({ pattern: "mv3_ep", react: "🎯", dontAddCommandList: true, filename: __fi
                 const quality = `${dl.resolution || "?"}p`;
                 const size = dl.sizeLabel || "N/A";
                 qualityList += `*${formatNumber(numrep.length + 1)} ||* 🎯 ${quality}  •  📦 ${size}  •  ⏱ ${formatDuration(dl.duration)}\n`;
-                numrep.push(`${prefix}movie3_dl ${[provider, id, title, quality, size, cover, epLabel, season, episode].join("🎈")}`);
+                numrep.push(`${prefix}movie3_dl ${[streamResult.provider, id, title, quality, size, cover, epLabel, season, episode].join("🎈")}`);
             }
             const msg = await conn.sendMessage(from, { ...coverMedia, caption: `${qualityList}\n${config.FOOTER}` }, { quoted: mek });
             await storenumrepdata({ key: msg.key, numrep, method: "nondecimal" });
@@ -364,7 +407,7 @@ cmd({ pattern: "movie3_dl", react: "⬇️", dontAddCommandList: true, filename:
             if (block) return reply(block);
             if (!q) return reply("*Usage: .movie3_dl <url>🎈<title>🎈<quality>🎈<size>🎈<cover>🎈<epLabel>*");
             const parts = q.split("🎈");
-            const provider = parts[0] === "pakidev" ? "pakidev" : "direct";
+            const provider = ["pakidev", "cinverse"].includes(parts[0]) ? parts[0] : "direct";
             const isProviderSelection = provider !== "direct";
             let downloadUrl = isProviderSelection ? "" : parts[0]?.trim() || "";
             const id = isProviderSelection ? parts[1]?.trim() : "";
@@ -383,6 +426,7 @@ cmd({ pattern: "movie3_dl", react: "⬇️", dontAddCommandList: true, filename:
             await inputMovie(true, displayTitle, Date.now());
             await m.react("⬆️");
             if (provider === "pakidev") downloadUrl = await freshMovieStreamUrl(id, season, episode, quality);
+            if (provider === "cinverse") downloadUrl = cinverseDownloadUrl(id, season, episode, quality);
             let thumbnailBuffer;
             try { if (coverBuf) thumbnailBuffer = await resizeThumbnail(coverBuf); } catch (_) {}
             const safeTitle = displayTitle.replace(/[/\\:*?"<>|]/g, " ").trim();
@@ -397,10 +441,12 @@ cmd({ pattern: "movie3_dl", react: "⬇️", dontAddCommandList: true, filename:
                 try {
                     movieStream = await fetchMovieMediaStream(downloadUrl, {
                         retries: 3,
-                        headers: {},
+                        headers: provider === "cinverse" ? { "X-Api-Key": CINVERSE_API_KEY } : {},
                         refreshFn: provider === "pakidev"
                             ? () => freshMovieStreamUrl(id, season, episode, quality)
-                            : null,
+                            : provider === "cinverse"
+                                ? async () => cinverseDownloadUrl(id, season, episode, quality)
+                                : null,
                     });
                     const docPayload = { document: { stream: movieStream }, fileName, mimetype: "video/mp4", caption };
                     if (thumbnailBuffer) docPayload.jpegThumbnail = thumbnailBuffer;
