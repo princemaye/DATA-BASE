@@ -19,14 +19,17 @@
 // the fields natively (or a sendAudioSticker/sendSoundSticker method),
 // those are used instead and the patch is skipped.
 //
-// Two more pieces real sound stickers carry (verified Dec 2026
-// against wa-sound-sticker / toxic-baileys wire captures):
-//   * WebP EXIF (0x5741) JSON includes "sound-sha256": base64
-//     SHA-256 of the unencrypted Ogg/Opus. Without it clients show
-//     a silent sticker even when the proto is correct.
-//   * contextInfo.mediaDomainInfo (ContextInfo field 74:
-//     {1:1, 2:mediaKey}) on both media, plus ContextInfo field 82
-//     marker 13001 on the sticker side flagging an audio sticker.
+// Relay-shape mechanism adapted from the working reference the
+// user supplied (Kerm / KG TECH sticker.js) — credit to them.
+// Relay shape matters (fixed 2026-12-31 from a working reference
+// implementation the user supplied): relayMessage must receive
+// { stickerMessage: { ..., audioMessage } } so Baileys' send path
+// still sees a sticker and emits the media stanza/mediatype;
+// Message.encode rewrites it into the field-134 envelope on the
+// wire. Relaying { audioStickerMessage } directly (our old shape)
+// sent the wrong stanza and clients showed it silent. No guessed
+// contextInfo marker/mediaDomainInfo fields are added on send;
+// the decode patch still reads them when other clients send them.
 // The decode patch MUST be installed before the socket connects
 // (index.js / lib/msg.js call ensurePatched at load): patching
 // only on send meant incoming field 134 / StickerMessage field 26
@@ -297,12 +300,21 @@ function patchProto(p) {
         const prevEncode = M.encode;
         M.encode = function (message, writer) {
             const wrapper = message && message.audioStickerMessage;
+            // Relayed shape is { stickerMessage: { audioMessage } }
+            // (so Baileys emits the sticker media stanza); rewrite
+            // it into the native field-134 envelope here, on wire.
+            const sticker = !wrapper && message && message.stickerMessage;
+            const soundSticker = sticker && sticker.audioMessage ? sticker : null;
             if (wrapper) delete message.audioStickerMessage;
+            if (soundSticker) delete message.stickerMessage;
             const w = prevEncode.call(this, message, writer);
-            if (wrapper) {
-                message.audioStickerMessage = wrapper;
+            if (wrapper) message.audioStickerMessage = wrapper;
+            if (soundSticker) message.stickerMessage = soundSticker;
+            const inner = wrapper ? wrapper.message
+                : soundSticker ? { stickerMessage: soundSticker } : null;
+            if (inner) {
                 const sub = w.uint32(1074).fork(); // field 134, wire 2
-                if (wrapper.message) M.encode(wrapper.message, sub.uint32(10).fork()).ldelim();
+                prevEncode.call(M, inner, sub.uint32(10).fork()).ldelim(); // original encode: no re-wrap
                 sub.ldelim();
             }
             return w;
@@ -519,16 +531,14 @@ function extractSoundSticker(input) {
 }
 
 function buildSoundStickerContent(stickerMessage, audioMessage) {
+    // Relay as stickerMessage (Baileys media stanza); encode
+    // rewrites to audioStickerMessage field 134 on the wire.
     return {
-        audioStickerMessage: {
-            message: {
-                stickerMessage: {
-                    ...stickerMessage,
-                    premium: 0,
-                    emojis: ['🔊'],
-                    audioMessage,
-                },
-            },
+        stickerMessage: {
+            ...stickerMessage,
+            premium: 0,
+            emojis: ['🔊'],
+            audioMessage,
         },
         messageContextInfo: { messageSecret: crypto.randomBytes(32) },
     };
@@ -565,9 +575,8 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
     }
 
     const b = baileys || loadBaileys();
-    if (!b || typeof b.prepareWAMessageMedia !== 'function' ||
-        typeof b.generateWAMessageFromContent !== 'function') {
-        throw new Error('prepareWAMessageMedia/generateWAMessageFromContent unavailable');
+    if (!b || typeof b.prepareWAMessageMedia !== 'function') {
+        throw new Error('prepareWAMessageMedia unavailable');
     }
     if (!conn || typeof conn.waUploadToServer !== 'function' ||
         typeof conn.relayMessage !== 'function') {
@@ -593,12 +602,6 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
     audioMessage.mimetype = 'audio/ogg; codecs=opus';
     audioMessage.ptt = false;
     if (waveform && !audioMessage.waveform) audioMessage.waveform = waveform;
-    if (audioMessage.mediaKey) {
-        audioMessage.contextInfo = {
-            ...(audioMessage.contextInfo || {}),
-            mediaDomainInfo: { domain: 1, mediaKey: toBuffer(audioMessage.mediaKey) },
-        };
-    }
 
     const { stickerMessage } = await b.prepareWAMessageMedia(
         { sticker, isAnimated: true, width: 512, height: 512, mimetype: 'image/webp' },
@@ -610,21 +613,18 @@ async function sendSoundSticker(conn, jid, { sticker, audio, seconds, waveform, 
     stickerMessage.mimetype = 'image/webp';
     if (!stickerMessage.stickerSentTs) stickerMessage.stickerSentTs = Date.now();
     const contextInfo = quotedContextInfo(quoted, me);
-    stickerMessage.contextInfo = {
-        ...(stickerMessage.contextInfo || {}),
-        ...(contextInfo || {}),
-        ...(stickerMessage.mediaKey
-            ? { mediaDomainInfo: { domain: 1, mediaKey: toBuffer(stickerMessage.mediaKey) } }
-            : {}),
-        __audioStickerMarker: 13001,
-    };
+    if (contextInfo) {
+        stickerMessage.contextInfo = {
+            ...(stickerMessage.contextInfo || {}),
+            ...contextInfo,
+        };
+    }
 
     const content = buildSoundStickerContent(stickerMessage, audioMessage);
-    const msg = b.generateWAMessageFromContent(jid, content, { userJid: me });
-    if (!msg || !msg.message || !msg.message.audioStickerMessage) {
-        throw new Error('sound sticker content was dropped by Baileys proto');
-    }
-    await conn.relayMessage(jid, msg.message, { messageId: msg.key && msg.key.id });
+    const messageId = typeof b.generateMessageIDV2 === 'function'
+        ? b.generateMessageIDV2(me)
+        : crypto.randomBytes(16).toString('hex').toUpperCase();
+    await conn.relayMessage(jid, content, { messageId });
     return 'relay';
 }
 

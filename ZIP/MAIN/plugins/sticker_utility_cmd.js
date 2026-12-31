@@ -11,6 +11,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 const { cmd } = require('../command.js');
+const { extractSoundSticker } = require('../lib/sound-sticker');
 const config = require('../config');
 
 let sharp;
@@ -161,7 +162,7 @@ function mediaKind(type, mimetype) {
     if (type === 'imageMessage' || mimetype.startsWith('image/')) return 'image';
     if (type === 'videoMessage' || mimetype.startsWith('video/')) return 'video';
     if (type === 'audioMessage' || mimetype.startsWith('audio/')) return 'audio';
-    if (type === 'stickerMessage') return 'sticker';
+    if (type === 'stickerMessage' || type === 'audioStickerMessage') return 'sticker';
     return null;
 }
 
@@ -703,12 +704,27 @@ cmd({
 async function convertAudioHandler(conn, mek, m, { from, reply, quoted }, format) {
     const src = quotedTarget(m, quoted);
     const kind = src && mediaKind(src.type, src.mimetype);
-    if (kind !== 'audio' && kind !== 'video') {
-        return reply(`📌 Reply to an audio or video with .to${format}`);
+    // Sound sticker: extract its embedded audio track.
+    const soundSticker = src && (kind === 'sticker' || src.type === 'audioStickerMessage')
+        ? extractSoundSticker(src.target) || extractSoundSticker(m?.quoted) || extractSoundSticker(quoted)
+        : null;
+    if (kind !== 'audio' && kind !== 'video' && !soundSticker?.audioMessage) {
+        return reply(kind === 'sticker'
+            ? '📌 That sticker has no sound. Reply to a sound sticker, audio or video.'
+            : `📌 Reply to an audio, video or sound sticker with .to${format}`);
     }
     try {
         await react(m, '⏳');
-        const buffer = await src.download();
+        let buffer;
+        if (soundSticker?.audioMessage) {
+            const { downloadContentFromMessage } = require('prince-baileys');
+            const stream = await downloadContentFromMessage(soundSticker.audioMessage, 'audio');
+            const chunks = [];
+            for await (const chunk of stream) chunks.push(chunk);
+            buffer = Buffer.concat(chunks);
+        } else {
+            buffer = await src.download();
+        }
         const inExt = kind === 'video' ? 'mp4' : 'audio';
         const args = format === 'mp3'
             ? (inp, out) => ['-y', '-i', inp, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', out]
@@ -747,9 +763,9 @@ cmd({
     pattern: 'toaudio',
     alias: ['extractaudio'],
     react: '🎧',
-    desc: 'Extract audio from quoted video or resend audio',
+    desc: 'Extract audio from quoted video, sound sticker, or resend audio',
     category: 'convert',
-    use: 'toaudio (reply to video/audio)',
+    use: 'toaudio (reply to video/audio/sound sticker)',
     filename: __filename,
 }, async (conn, mek, m, ctx) => convertAudioHandler(conn, mek, m, ctx, 'mp3'));
 
