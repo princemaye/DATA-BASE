@@ -135,19 +135,23 @@ function repackStickerExif(buffer, packName, authorName, extra = {}) {
 
 const STICKER_MAX_BYTES = 1024 * 1024; // WhatsApp animated sticker ceiling
 const STICKER_RETRY_BYTES = 950 * 1024;
+const STICKER_MAX_SECONDS = 10; // long videos auto-trim to the first 10s
 
-// Replied video/GIF -> animated sticker. Caps at 6s like V6, 512x512,
-// center-crop fills the square by default (crop:false pads the whole
-// frame), retries at lower fps/quality/duration while too large.
+// Replied video/GIF -> animated sticker. Auto-trims to the first
+// 10s (never rejects for length), 512x512, center-crop fills the
+// square by default (crop:false pads the whole frame), retries at
+// lower fps/quality while too large; only as a last size rescue
+// does it shorten below 10s rather than fail.
 // Note: the WebP itself carries no audio; WhatsApp sound stickers
 // link a separate Ogg/Opus upload in the message proto instead
 // (lib/sound-sticker.js), so -an here is correct.
 async function videoToAnimatedSticker(buffer, { pack, author, crop = true, ffmpegBin = findFfmpeg() } = {}) {
     if (!buffer?.length) throw new Error('Empty media buffer');
     const attempts = [
-        { fps: 12, quality: 55, seconds: 6 },
-        { fps: 8, quality: 35, seconds: 6 },
-        { fps: 5, quality: 25, seconds: 4 },
+        { fps: 12, quality: 55, seconds: STICKER_MAX_SECONDS },
+        { fps: 8, quality: 35, seconds: STICKER_MAX_SECONDS },
+        { fps: 5, quality: 25, seconds: STICKER_MAX_SECONDS },
+        { fps: 5, quality: 18, seconds: 6 },
     ];
     const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const tmpIn = path.join(os.tmpdir(), `stk_in_${id}`);
@@ -242,4 +246,5 @@ module.exports = {
     videoToAnimatedSticker,
     stickerToVideoOrImage,
     STICKER_MAX_BYTES,
+    STICKER_MAX_SECONDS,
 };

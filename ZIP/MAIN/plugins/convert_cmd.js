@@ -1125,7 +1125,7 @@ cmd({
     pattern: "sticker",
     react: "🖼️",
     alias: ["s", "stic", "stik"],
-    desc: "Converts a replied image/video/gif/sticker to a sticker. Video with sound becomes a sound sticker (tap to play); --nosound for silent. Center-crop fills the square; --full keeps the whole frame.",
+    desc: "Converts a replied image/video/gif/sticker to a sticker. Long videos auto-trim to the first 10 seconds. Video with sound becomes a sound sticker (tap to play); --nosound for silent. Center-crop fills the square; --full keeps the whole frame.",
     category: "convert",
     use: "sticker [--full] [--nosound] <Reply to image/video/gif/sticker>",
     filename: __filename
@@ -1144,13 +1144,13 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
             return reply("❌ Please reply to an image, video, gif or sticker!");
         }
 
-        // V6 limits for video stickers: max 8MB / 10 seconds.
+        // Long videos are auto-trimmed to the first 10 seconds
+        // (video + sound) instead of rejected. Only a huge file is
+        // refused, since the quoted media downloads into memory.
         if (isQuotedVideo && !isQuotedSticker) {
-            const seconds = Number(quotedMsg.msg?.seconds || quotedMsg.seconds || 0);
             const declaredSize = Number(quotedMsg.msg?.fileLength || quotedMsg.fileLength || 0);
-            if (seconds > 10) return reply(`❌ Video too long (${seconds}s). Max is 10 seconds.`);
-            if (declaredSize > 8 * 1024 * 1024) {
-                return reply(`❌ Video too large (${(declaredSize / 1048576).toFixed(1)} MB). Max is 8 MB.`);
+            if (declaredSize > 64 * 1024 * 1024) {
+                return reply(`❌ Video too large (${(declaredSize / 1048576).toFixed(1)} MB). Max is 64 MB.`);
             }
         }
 
@@ -1219,7 +1219,7 @@ async (conn, mek, m, { reply, quoted, q, from, pushname }) => {
                 const quotedSeconds = Number(quotedMsg.msg?.seconds || quotedMsg.seconds || 0);
                 const extracted = await extractStickerAudio(buffer, {
                     ffmpegBin,
-                    seconds: quotedSeconds ? Math.min(quotedSeconds, 6) : 6,
+                    seconds: quotedSeconds ? Math.min(quotedSeconds, 10) : 10,
                 });
                 if (extracted?.audio?.length) {
                     await sendSoundSticker(conn, from, {

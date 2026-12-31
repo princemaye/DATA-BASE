@@ -50,7 +50,7 @@ const { findFfmpeg, readStickerExif, repackStickerExif } = require('./sticker-co
 
 const AUDIO_MAX_BYTES = 950 * 1024;
 const STICKER_MAX_BYTES = 950 * 1024;
-const DEFAULT_SECONDS = 6; // matches videoToAnimatedSticker cap
+const DEFAULT_SECONDS = 10; // matches videoToAnimatedSticker auto-trim cap
 
 let baileysModule;
 try { baileysModule = require('prince-baileys'); } catch (_) { baileysModule = null; }
