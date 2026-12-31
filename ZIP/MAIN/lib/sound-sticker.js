@@ -50,7 +50,7 @@ const { findFfmpeg, readStickerExif, repackStickerExif } = require('./sticker-co
 
 const AUDIO_MAX_BYTES = 950 * 1024;
 const STICKER_MAX_BYTES = 950 * 1024;
-const DEFAULT_SECONDS = 10; // matches videoToAnimatedSticker auto-trim cap
+const DEFAULT_SECONDS = 30; // matches videoToAnimatedSticker auto-trim cap
 
 let baileysModule;
 try { baileysModule = require('prince-baileys'); } catch (_) { baileysModule = null; }
@@ -437,12 +437,14 @@ async function computeWaveform(tmpIn, ffmpegBin, seconds) {
 // sticker. Throws only on unexpected ffmpeg failure.
 async function extractStickerAudio(buffer, { ffmpegBin = findFfmpeg(), seconds = DEFAULT_SECONDS } = {}) {
     if (!buffer?.length) return null;
-    const cap = Math.min(Math.max(1, Number(seconds) || DEFAULT_SECONDS), 10);
+    const cap = Math.min(Math.max(1, Number(seconds) || DEFAULT_SECONDS), DEFAULT_SECONDS);
     const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const tmpIn = path.join(os.tmpdir(), `snd_in_${id}`);
     fs.writeFileSync(tmpIn, buffer);
     try {
-        for (const bitrate of ['64k', '32k']) {
+        // Longer sound, lower bitrate: 30s at 64k would exceed
+        // WhatsApp's 256KB sound guideline; 40k keeps it ~150KB.
+        for (const bitrate of (cap > 20 ? ['40k', '32k'] : ['64k', '32k'])) {
             const tmpOut = path.join(os.tmpdir(), `snd_out_${id}_${bitrate}.ogg`);
             try {
                 await runFfmpeg(ffmpegBin, [
