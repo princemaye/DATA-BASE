@@ -273,14 +273,14 @@ async (conn, mek, m, { from, reply, q }) => {
         await m.react("⏳");
         const { data } = await axios.get(`${PRINCE_API_BASE}/imagine`, {
             params: { apikey: PRINCE_API_KEY, prompt, style, ratio },
-            timeout: 180000,
+            timeout: 300000,
         });
         const imageUrl = data?.result?.image_url;
         if (!data?.success || !imageUrl) throw new Error(data?.error || "API returned no image");
         await m.react("✅");
         return conn.sendMessage(from, {
             image: { url: imageUrl },
-            caption: `🎨 *${prompt.slice(0, 200)}*${style ? `\n🖌️ ${style}` : ""}${ratio ? ` · ${ratio}` : ""}\n> ${config.FOOTER}`,
+            caption: `🎨 *${prompt.length > 60 ? `${prompt.slice(0, 57)}…` : prompt}*${style ? `\n🖌️ ${style}` : ""}${ratio ? ` · ${ratio}` : ""}\n> ${config.FOOTER}`,
         }, { quoted: mek });
     } catch (e) {
         console.error("imagine error:", e.message);
