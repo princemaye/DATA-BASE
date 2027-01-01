@@ -22,7 +22,6 @@ const ymd_db = new DBM(dbData.TOKEN, dbData.USER_NAME, dbData.REPO_NAME);
 const KERM_API_URL = 'https://kerm-api.vercel.app';
 const KERM_API_KEY = process.env.KERM_API_KEY || 'kerm_bIRDZaw4V-bXg-adu_f8v7Cz';
 const PRINCE_DOWNLOADER_API = 'https://api.princetechn.com/downloader';
-const PRINCE_DOWNLOADER_API_KEY = PRINCE_API_KEY;
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
@@ -120,9 +119,12 @@ async function openMediaStream(url, headers = MEDIA_STREAM_HEADERS, timeout = 12
 
 // Opens a fresh stream per send (a stream can only be consumed once, so
 // audio + document each get their own). If the signed link is rejected
-// before streaming starts (403/404/410), re-resolve it once and retry.
-function createYoutubeMediaOpener(sourceUrl, kind, quality, initialDownloadUrl) {
+// before streaming starts, fall over to the other download lane, then
+// re-resolve the first lane once. A resolver returning a URL is not proof
+// the file streams, so the stream open itself is the validation.
+function createYoutubeMediaOpener(sourceUrl, kind, quality, initialDownloadUrl, initialLane = 'prince') {
     let downloadUrl = initialDownloadUrl;
+    let lane = initialLane;
     return {
         get downloadUrl() { return downloadUrl; },
         async open() {
@@ -130,10 +132,23 @@ function createYoutubeMediaOpener(sourceUrl, kind, quality, initialDownloadUrl) 
                 return await openMediaStream(downloadUrl);
             } catch (error) {
                 error.response?.data?.destroy?.();
-                if (![403, 404, 410].includes(error?.response?.status)) throw error;
-                const refreshed = await downloadYoutubeFromPrinceApi(sourceUrl, kind, quality);
-                downloadUrl = refreshed.downloadUrl;
-                return openMediaStream(downloadUrl);
+                const status = error?.response?.status;
+                if (status && ![403, 404, 410, 429, 500, 502, 503, 504].includes(status)) throw error;
+                const lanesToTry = lane === 'prince' ? ['keith', 'prince'] : ['prince', 'keith'];
+                let lastError = error;
+                for (const nextLane of lanesToTry) {
+                    try {
+                        const refreshed = await resolveYoutubeDownload(sourceUrl, kind, quality, nextLane);
+                        const opened = await openMediaStream(refreshed.downloadUrl);
+                        downloadUrl = refreshed.downloadUrl;
+                        lane = refreshed.lane;
+                        return opened;
+                    } catch (laneError) {
+                        laneError.response?.data?.destroy?.();
+                        lastError = laneError;
+                    }
+                }
+                throw lastError;
             }
         },
     };
@@ -155,7 +170,7 @@ async function downloadYoutubeFromPrinceApi(url, kind, quality) {
     const endpoint = kind === 'audio' ? 'mp3' : 'mp4';
     const response = await axios.get(`${PRINCE_DOWNLOADER_API}/${endpoint}`, {
         params: {
-            apikey: PRINCE_DOWNLOADER_API_KEY,
+            apikey: PRINCE_API_KEY,
             url,
             quality: String(quality)
         },
@@ -177,8 +192,49 @@ async function downloadYoutubeFromPrinceApi(url, kind, quality) {
         downloadUrl,
         title: result.title,
         thumbnail: result.thumbnail,
-        quality: result.quality
+        quality: result.quality,
+        lane: 'prince'
     };
+}
+
+// Fallback lane: the same service that already powers song search in this
+// file. Its yta/ytv routes return a direct media URL string.
+async function downloadYoutubeFromKeithApi(url, kind) {
+    const apiBase = await getKeithApiBase();
+    const endpoint = kind === 'audio' ? 'yta' : 'ytv';
+    const response = await axios.get(`${apiBase}/download/${endpoint}`, {
+        params: { url },
+        timeout: 90000,
+        validateStatus: () => true
+    });
+    const data = response.data;
+    const downloadUrl = typeof data?.result === 'string'
+        ? data.result
+        : data?.result?.download_url || data?.result?.url;
+    if (response.status < 200 || response.status >= 300 || !downloadUrl) {
+        throw new Error(`Fallback ${endpoint} downloader failed: HTTP ${response.status}`);
+    }
+    return { downloadUrl, title: data?.result?.title, lane: 'keith' };
+}
+
+// Prince API first, fallback lane second. With `onlyLane` set, resolve just
+// that lane (used by the media opener when a stream fails mid-delivery).
+async function resolveYoutubeDownload(url, kind, quality, onlyLane) {
+    const lanes = onlyLane
+        ? [onlyLane]
+        : ['prince', 'keith'];
+    let lastError;
+    for (const lane of lanes) {
+        try {
+            return lane === 'prince'
+                ? await downloadYoutubeFromPrinceApi(url, kind, quality)
+                : await downloadYoutubeFromKeithApi(url, kind);
+        } catch (error) {
+            lastError = error;
+            console.warn(`YouTube ${kind} lane ${lane} failed: ${error.message}`);
+        }
+    }
+    throw lastError || new Error('No download lane returned a file.');
 }
 
 const mime = require('mime-types');
@@ -457,7 +513,7 @@ cmd({
 
     } catch (error) {
         console.error(error);
-        await reply(errorMg, "❌");
+        await reply("❌ Could not find or download that song. Check the name and try again in a few minutes.", "❌");
     }
 });
 
@@ -479,7 +535,7 @@ cmd({
         const type = parts[1]?.trim().toLowerCase() || 'audio';
         const title = parts.slice(2).join(" ") || 'Unknown Title';
 
-        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "audio", 128);
+        const { downloadUrl, title: apiTitle, lane } = await resolveYoutubeDownload(url, "audio", 128);
 
         if(!downloadUrl){
             reply(downUrlNotfound, "⁉️");
@@ -487,7 +543,7 @@ cmd({
         }
 
         // Stream host -> Baileys -> WhatsApp; never buffer the whole song.
-        const media = createYoutubeMediaOpener(url, "audio", 128, downloadUrl);
+        const media = createYoutubeMediaOpener(url, "audio", 128, downloadUrl, lane);
         const sanitizedTitle = (apiTitle || title).replace(/[<>:\"/\\|?*]/g, '').substring(0, 100);
         const audioPayload = (stream) => ({
             audio: { stream },
@@ -538,10 +594,7 @@ cmd({
         }
     } catch (e) {
         console.log(e);
-        const reason = e?.response?.data?.error || e?.message || "";
-        await reply(/turnstile/i.test(reason)
-            ? "⛔ The media API is requiring Turnstile verification on this request. The bot cannot bypass that challenge; check the API's permitted bot/server access or ask the API operator to allow this deployment."
-            : errorMg, "❌");
+        await reply("❌ Could not download that song. The download service failed — please try again in a few minutes.", "❌");
     }
 });
 
@@ -619,7 +672,7 @@ cmd({
         
     } catch (error) {
         console.error(error);
-        await reply(errorMg, "❌");
+        await reply("❌ Could not find or download that video. Check the name and try again in a few minutes.", "❌");
     }
 });
 
@@ -640,7 +693,7 @@ cmd({
         // Previously saved replies may include a quality token; the API chooses quality itself.
         const type = parts.find((part) => ["video", "doc", "both"].includes(part.toLowerCase()))?.toLowerCase() || "doc";
         const durationSec = parseInt(parts[parts.findIndex((part) => part.toLowerCase() === "both") + 1], 10) || 0;
-        const { downloadUrl, title: apiTitle } = await downloadYoutubeFromPrinceApi(url, "video", 720);
+        const { downloadUrl, title: apiTitle, lane } = await resolveYoutubeDownload(url, "video", 720);
 
         if(!downloadUrl){
                 reply(downUrlNotfound, "⁉️");
@@ -648,7 +701,7 @@ cmd({
         }
 
         // Stream host -> Baileys -> WhatsApp; never buffer the whole video.
-        const media = createYoutubeMediaOpener(url, "video", 720, downloadUrl);
+        const media = createYoutubeMediaOpener(url, "video", 720, downloadUrl, lane);
         const safeTitle = (apiTitle || 'YouTube Video').replace(/[<>:\"/\\|?*]/g, '').substring(0, 100);
         const videoPayload = (stream) => ({ video: { stream }, caption: `${apiTitle || 'YouTube Video'}\n\n> ${config.FOOTER}` });
         const documentPayload = (stream, title) => ({ document: { stream }, fileName: `${title}.mp4`, mimetype: "video/mp4", caption: `${title}\n\n> ${config.FOOTER}` });
@@ -689,10 +742,7 @@ cmd({
         }
     } catch (e) {
         console.log(e);
-        const reason = e?.response?.data?.error || e?.message || "";
-        await reply(/turnstile/i.test(reason)
-            ? "⛔ The media API is requiring Turnstile verification on this request. The bot cannot bypass that challenge; check the API's permitted bot/server access or ask the API operator to allow this deployment."
-            : errorMg, "❌");
+        await reply("❌ Could not download that video. The download service failed — please try again in a few minutes.", "❌");
     }
 });
 
@@ -730,7 +780,7 @@ cmd({
         });
     } catch (error) {
         console.error(error);
-        await reply(errorMg, "❌");
+        await reply("❌ Could not find or download that song. Check the name and try again in a few minutes.", "❌");
     }
 });
 
@@ -756,7 +806,7 @@ cmd({
         });
     } catch (error) {
         console.error(error);
-        await reply(errorMg, "❌");
+        await reply("❌ Could not find or download that video. Check the name and try again in a few minutes.", "❌");
     }
 });
 
